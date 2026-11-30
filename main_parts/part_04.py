@@ -498,6 +498,8 @@ async def api_user_business_upsert(
         scrape_result=request.latest_scrape_result,
         analysis=request.latest_analysis,
         phase1_score=phase1_score,
+        # naming a business_id means "update that one": if it's gone, don't make another
+        allow_create=not request.business_id,
     )
     public = _public_business_doc(business)
     if not public:
@@ -848,6 +850,9 @@ async def api_public_report(token: str):
         c for c in (business.get("systemCompetitors") or [])
         if isinstance(c, dict) and c.get("score_basis") == "measured"
     ]
+    picked = {c["domain"] for c in chosen_competitors(business.get("competitors"), business.get("systemCompetitors")) if c["domain"]}
+    if picked:
+        system_competitors = [c for c in system_competitors if _normalize_site(str(c.get("domain") or "")) in picked]
     competitor_scores = [
         float(c.get("score")) for c in system_competitors
         if isinstance(c, dict) and isinstance(c.get("score"), (int, float))
@@ -1318,6 +1323,45 @@ def _run_models_progress(results) -> dict:
     return out
 
 
+def _run_question_answers(results) -> list:
+    """Guided setup screen 8 ("Answers so far"): for each question that has answers, how many of the AIs
+    answered and how many of those named the business. Failed answers are left out (A4)."""
+    out = []
+    for qid, row in (results or {}).items():
+        providers = row.get("providers") if isinstance(row, dict) else None
+        if not isinstance(providers, dict):
+            continue
+        answered = named = 0
+        for name in ("chatgpt", "claude", "gemini", "perplexity"):
+            pdata = providers.get(name)
+            if not isinstance(pdata, dict) or provider_result_state(pdata) != "ok":
+                continue
+            answered += 1
+            if pdata.get("mentioned") or str(pdata.get("status") or "") == "Mentioned":
+                named += 1
+        if answered:
+            out.append({"id": str(qid), "answered_by": answered, "named_by": named})
+    return out
+
+
+def _run_market_place(ladder) -> dict | None:
+    """Guided setup screen 9 ("You against 3 competitors: 2nd of 4"): the business's place on the measured
+    ladder and who is named most. None until at least one competitor was measured (A2)."""
+    if not isinstance(ladder, dict) or not ladder.get("measured"):
+        return None
+    rows = [r for r in (ladder.get("rows") or []) if isinstance(r, dict)]
+    me = next((i for i, r in enumerate(rows) if r.get("is_user")), None)
+    if me is None or len(rows) < 2:
+        return None
+    top = next((r for r in rows if not r.get("is_user")), None)
+    return {
+        "place": me + 1,
+        "of": len(rows),
+        "competitors": len(rows) - 1,
+        "named_most": (top.get("name") or top.get("domain")) if top and rows[0] is top else None,
+    }
+
+
 @app.get("/api/scan-runs/{run_id}")
 async def api_scan_run_status(run_id: str, current_user: dict = Depends(get_current_user)):
     """What the progress screen shows: each leg's state, the tracker's question count, the score."""
@@ -1330,12 +1374,16 @@ async def api_scan_run_status(run_id: str, current_user: dict = Depends(get_curr
     tracker = legs.get("tracker") or {}
     progress = None
     models_progress = None
+    answers = None
+    market = None
     competitors_found = None
     if tracker.get("job_id") and phase5_jobs_col is not None:
-        job = await phase5_jobs_col.find_one({"job_id": tracker["job_id"]}, projection={"processed": 1, "total": 1, "status": 1, "error": 1, "results": 1, "deep_competitors": 1})
+        job = await phase5_jobs_col.find_one({"job_id": tracker["job_id"]}, projection={"processed": 1, "total": 1, "status": 1, "error": 1, "results": 1, "deep_competitors": 1, "market_ladder": 1})
         if job:
             progress = {"processed": job.get("processed") or 0, "total": job.get("total") or 0, "status": job.get("status"), "error": job.get("error")}
             models_progress = _run_models_progress(job.get("results"))
+            answers = _run_question_answers(job.get("results"))
+            market = _run_market_place(job.get("market_ladder"))
             competitors_found = len(job.get("deep_competitors") or [])
     return {
         "run_id": run_id,
@@ -1345,6 +1393,8 @@ async def api_scan_run_status(run_id: str, current_user: dict = Depends(get_curr
         "legs": {n: {k: v for k, v in (legs.get(n) or {}).items() if k in ("status", "error", "http_status", "score", "pages")} for n in _LEG_LABELS if n in legs},
         "tracker_progress": progress,
         "models": models_progress,
+        "answers": answers,
+        "market": market,
         "competitors_found": competitors_found,
         "wonder_score": run.get("wonder_score"),
         "inputs": run.get("inputs"),

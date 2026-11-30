@@ -699,6 +699,9 @@ async def get_onboarding_suggestions(
     - Every field must be specific to THIS business, not boilerplate that could describe any company.
     - If the category is unknown, infer the most likely one from the business name/description before writing services and audience.
     - services and targetAudience must be short phrases (2-5 words each), not full sentences.
+    - services[0] MUST be the MAIN product or service itself, named the way a customer would search for it
+      (for example "Online store builder", "Neighbourhood bakery", "Family dentist") - never a single feature,
+      payment method or integration. Features come after it.
     - JSON only, no markdown.
     """
     try:

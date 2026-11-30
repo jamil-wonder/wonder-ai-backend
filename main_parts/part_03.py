@@ -69,6 +69,20 @@ def _snapshot_missing_providers(cached_row) -> set:
     return {k for k in _SNAPSHOT_PROVIDERS if not (isinstance(cached.get(k), dict) and provider_result_state(cached[k]) == "ok")}
 
 
+async def _chosen_competitors_for(business_id, discovered: list | None) -> list[dict]:
+    """The competitors the owner picked for this business ([] = none picked, or it can't be read)."""
+    if not business_id or businesses_col is None:
+        return []
+    try:
+        doc = await businesses_col.find_one({"_id": ObjectId(str(business_id))}, {"competitors": 1, "systemCompetitors": 1})
+    except Exception as e:
+        print(f"[Phase5] couldn't read chosen competitors: {e}")
+        return []
+    if not doc:
+        return []
+    return chosen_competitors(doc.get("competitors"), [*(doc.get("systemCompetitors") or []), *(discovered or [])])
+
+
 async def _competitor_target_profile(business_id) -> dict:
     """J4: what the business says it is (category + sub-type + area). Competitor
     discovery and validation must match all three, not guess from the page."""
@@ -114,7 +128,11 @@ async def _upsert_user_business(
     business_id: str | None = None,
     scrape_result: dict | None = None,
     analysis: dict | None = None,
+    allow_create: bool = False,
 ) -> dict | None:
+    """Update the owner's saved business. A NEW one is only made with allow_create=True, which only
+    the setup flow's save passes: a scan or check of an unknown website never adds a business (nor
+    brings back a deleted one from an old tab)."""
     if not current_user or businesses_col is None:
         return None
 
@@ -130,6 +148,9 @@ async def _upsert_user_business(
             pass
     if not existing:
         existing = await businesses_col.find_one({"user_id": current_user["id"], "normalized_domain": normalized_domain})
+
+    if not existing and not allow_create:
+        return None
 
     if not existing:
         current_count = await businesses_col.count_documents({"user_id": current_user["id"]})
@@ -272,6 +293,11 @@ async def _upsert_user_business(
             query = {"user_id": current_user["id"], "normalized_domain": normalized_domain}
     else:
         query = {"user_id": current_user["id"], "normalized_domain": normalized_domain}
+
+    # the saved business we found is the one to write to: a stale id for a website that's already
+    # saved must not become a second copy of it
+    if existing and existing.get("_id") is not None:
+        query = {"_id": existing["_id"], "user_id": current_user["id"]}
 
     # Score history — one point per real scan, not one per ISO week.
     # This used to find-or-create a bucket keyed by week_id and overwrite

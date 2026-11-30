@@ -18,6 +18,9 @@ from .helpers import (
 from .providers import _call_openai_with_retry
 from .providers import _call_perplexity_with_retry
 from .providers import _call_claude_web_search_with_retry
+from .question_profile import is_online_location
+from .competitor_check import check_and_rank
+from .providers import _call_openai_chat_json
 from .scoring import compute_competitor_score, score_from_position
 
 
@@ -732,6 +735,8 @@ async def generate_public_competitor_suggestions(
     desired_count: int = 4,
     openai_only: bool = False,
     sub_type: str = "",
+    services: list[str] | None = None,
+    market: str = "",
 ) -> list[dict]:
     """Fast competitor suggestions for public signup/onboarding.
 
@@ -739,8 +744,23 @@ async def generate_public_competitor_suggestions(
     deeper multi-pass competitor scoring path.
     """
     domain = _normalize_domain(url)
-    desired_count = max(1, min(8, desired_count))
+    desired_count = max(1, min(10, desired_count))
     compact_questions = [str(q.get("text", "")).strip() for q in questions if str(q.get("text", "")).strip()][:8]
+
+    offers = ", ".join(s.strip() for s in (services or []) if s and s.strip())[:300]
+    online = is_online_location(location)
+    market = (market or "").strip()
+    if online and market:
+        location_rule = (f"- The target works online and its website serves {market}. Search for providers in and for {market}, including small local ones. "
+                         f"Every competitor MUST be based in or actively sell to {market}; prefer businesses based there over international products.")
+    elif online:
+        location_rule = ("- The target works online, not from one town. Find rivals that sell the same thing to the same customers. "
+                         "If the description or services show it serves a particular country or market, every competitor MUST serve that same market.")
+    elif location:
+        location_rule = (f"- The target's location is {location} — every competitor MUST be based in the same country (same city/region where possible). "
+                         "Never return a competitor from a different country than the target, even if the business name or category matches closely.")
+    else:
+        location_rule = "- Location is unknown for the target — do not assume any specific country; do not return competitors just because they share a category with no location signal to confirm."
 
     prompt = f"""
     You are a precise market-research assistant for a SaaS onboarding flow.
@@ -751,8 +771,9 @@ async def generate_public_competitor_suggestions(
     - Business name: {business_name or "unknown"}
     - Category: {category or "unknown"}
     - Specific type: {sub_type or "not specified"}
-    - Location: {location or "unknown"}
-    - Description: {description[:240] or "unknown"}
+    - What it offers: {offers or "unknown"}
+    - Location: {(("works online, serves " + market) if market else "works online") if online else (location or "unknown")}
+    - Description: {description[:400] or "unknown"}
 
     Search intents:
     {json.dumps(compact_questions)}
@@ -773,9 +794,14 @@ async def generate_public_competitor_suggestions(
     Rules:
     - Return exactly {desired_count} competitors if direct competitors can be verified.
     - Return fewer only when fewer verified direct competitors are found.
-    - Direct competitors must match the category and customer intent.
+    - A direct competitor is a business a customer would choose INSTEAD of the target: it sells the same main product or service
+      to the same kind of customer. The category is only a broad filing label - sharing it is not enough. Leave out suppliers,
+      partners, payment or delivery providers the target integrates with, and large general-purpose companies in the same industry.
     {"- The target's specific type is " + sub_type + " - every competitor MUST be that same specific type, not just the same broad category." if sub_type else ""}
-    {"- The target's location is " + location + " — every competitor MUST be based in the same country (same city/region where possible). Never return a competitor from a different country than the target, even if the business name or category matches closely." if location else "- Location is unknown for the target — do not assume any specific country; do not return competitors just because they share a category with no location signal to confirm."}
+    {location_rule}
+    - List them closest rival first: the ones a customer comparing options would most likely weigh against the target.
+    - Run several different searches (by product, by customer type, "alternatives to", and comparison lists) before answering.
+    - Keep each evidence to one short sentence.
     - Use the official homepage or official business website.
     - Do not include review sites, directories, booking platforms, articles, social media, or the target domain.
     - Do not invent domains.
@@ -804,8 +830,10 @@ async def generate_public_competitor_suggestions(
         response = await _call_claude_web_search_with_retry(
             prompt,
             retry_once=False,
-            timeout_sec=32,
-            max_uses=6,
+            # a search took 27 s of the old 32 s limit; running out meant falling back to unsearched guesses
+            timeout_sec=75,
+            max_uses=8,
+            max_tokens=2600,
         )
         provider_label = "claude-web-search"
 
@@ -856,5 +884,15 @@ async def generate_public_competitor_suggestions(
         c for c, ok in zip(candidates, reachable_flags)
         if ok is True
     ]
+
+    if not openai_only:
+        # the search's order is not a ranking and it can return look-alikes: check each one's own
+        # homepage, drop what isn't a rival and put the closest first
+        out = await check_and_rank(
+            out,
+            {"description": description[:400], "services": services or [], "category": sub_type or category,
+             "market": market or ("" if online else location)},
+            _call_openai_chat_json,
+        )
 
     return out[:desired_count]

@@ -36,7 +36,7 @@ def main() -> int:
     ):
         started = time.time()
         try:
-            client.models.generate_content(model=models[0], contents="Name one e-commerce platform used in Bangladesh.", config=config)
+            client.models.generate_content(model=models[0], contents="Name one high-street bakery chain in the UK.", config=config)
             print(f"{label}: OK in {time.time() - started:.1f}s")
         except Exception as exc:  # noqa: BLE001 - we want whatever Google said
             failed += 1

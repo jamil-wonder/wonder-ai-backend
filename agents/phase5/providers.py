@@ -491,6 +491,7 @@ async def _call_claude_web_search_json(
     prompt: str,
     timeout_sec: int | None = None,
     max_uses: int = 5,
+    max_tokens: int = 1400,
 ) -> dict | None:
     api_key = get_anthropic_api_key()
     model = get_anthropic_model_name()
@@ -499,7 +500,7 @@ async def _call_claude_web_search_json(
 
     payload = {
         "model": model,
-        "max_tokens": 1400,
+        "max_tokens": max_tokens,
         "temperature": 0,
         "system": "You are a strict JSON market research assistant. Search the web when needed. Return only valid JSON.",
         "messages": [{"role": "user", "content": prompt}],
@@ -634,10 +635,11 @@ async def _call_claude_web_search_with_retry(
     retry_once: bool = True,
     timeout_sec: int | None = None,
     max_uses: int = 5,
+    max_tokens: int = 1400,
 ) -> dict | None:
-    first = await _call_claude_web_search_json(prompt, timeout_sec=timeout_sec, max_uses=max_uses)
+    first = await _call_claude_web_search_json(prompt, timeout_sec=timeout_sec, max_uses=max_uses, max_tokens=max_tokens)
     if first is not None:
         return first
     if not retry_once:
         return None
-    return await _call_claude_web_search_json(prompt, timeout_sec=timeout_sec, max_uses=max_uses)
+    return await _call_claude_web_search_json(prompt, timeout_sec=timeout_sec, max_uses=max_uses, max_tokens=max_tokens)

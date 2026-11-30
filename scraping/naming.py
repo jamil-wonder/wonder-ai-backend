@@ -19,6 +19,32 @@ def clean_text(value: Optional[str]) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# schema.org blocks whose "name" is a page, picture or item title, not the business
+_NOT_A_BUSINESS_TYPE = {
+    "webpage", "website", "aboutpage", "contactpage", "collectionpage", "itempage", "profilepage", "faqpage",
+    "breadcrumblist", "listitem", "itemlist", "imageobject", "videoobject", "article", "blogposting",
+    "newsarticle", "product", "offer", "person", "review", "event", "question", "searchaction",
+    "sitenavigationelement", "webpageelement", "wpheader", "wpfooter",
+}
+
+
+def pick_schema_name(schemas: Iterable[object]) -> str:
+    """The business's name from JSON-LD, or "". A WebPage block usually comes first and its
+    name is the SEO page title ("Steak Restaurant London - Open-Fire Steakhouse | temper")."""
+    for node in schemas:
+        if not isinstance(node, dict):
+            continue
+        raw = node.get("@type")
+        types = {str(t).lower() for t in (raw if isinstance(raw, list) else [raw]) if t}
+        if types & _NOT_A_BUSINESS_TYPE:
+            continue
+        for key in ("name", "legalName"):
+            value = node.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return ""
+
+
 def _alnum(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.lower())
 

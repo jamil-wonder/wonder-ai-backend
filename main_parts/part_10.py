@@ -281,11 +281,12 @@ async def _run_weekly_business_pipeline(biz_doc: dict, week_id: str, trigger: st
         except Exception as insight_err:
             print(f"[Scheduler] AI insights unavailable for {url}: {insight_err}")
 
-        tracker_email_data: dict | None = None
         # Set False when the tracker leg ran but did not finish "completed"
         # (incomplete / failed / timed out). The week is then NOT stamped, so
         # the next catch-up pass retries it instead of treating it as done.
         tracker_ok = True
+        # (this week's completed check, last week's) - what the Monday email is written from
+        monday_checks: tuple[dict, dict | None] | None = None
 
         # L3: blogs are never generated on their own - only when the owner presses
         # Generate - so the weekly run does not write any.
@@ -385,6 +386,7 @@ async def _run_weekly_business_pipeline(biz_doc: dict, week_id: str, trigger: st
                     try:
                         finished_job = await phase5_jobs_col.find_one({"job_id": tracker_job_id})
                         if finished_job and finished_job.get("status") == "completed":
+                            monday_checks = (finished_job, previous_tracker_job)
                             current_score = finished_job.get("overall_score")
                             previous_score = (previous_tracker_job or {}).get("overall_score")
                             current_results = finished_job.get("results") or {}
@@ -392,32 +394,8 @@ async def _run_weekly_business_pipeline(biz_doc: dict, week_id: str, trigger: st
                             question_text_by_id = {q["id"]: q["text"] for q in questions_dicts}
 
                             target_domain = _normalize_domain(url)
-                            what_moved, top_actions = _compute_weekly_diff(
-                                current_results=current_results,
-                                previous_results=previous_results,
-                                question_text_by_id=question_text_by_id,
-                                target_domain=target_domain,
-                            )
-
                             deep_competitors = finished_job.get("deep_competitors") or []
-                            competitor_scores = [
-                                float(c.get("score")) for c in deep_competitors
-                                if isinstance(c, dict) and isinstance(c.get("score"), (int, float))
-                            ]
-                            competitor_avg = (sum(competitor_scores) / len(competitor_scores)) if competitor_scores else None
-
                             if isinstance(current_score, (int, float)):
-                                # Handed to the single combined send below
-                                # instead of emailing separately here — see
-                                # tracker_email_data.
-                                tracker_email_data = {
-                                    "current_score": float(current_score),
-                                    "previous_score": float(previous_score) if isinstance(previous_score, (int, float)) else None,
-                                    "competitor_avg": competitor_avg,
-                                    "what_moved": what_moved,
-                                    "top_actions": top_actions,
-                                }
-
                                 # Alerts are a SEPARATE send from the weekly
                                 # report — "competitor alert only on a real
                                 # event," not bundled into the calm weekly
@@ -469,52 +447,6 @@ async def _run_weekly_business_pipeline(biz_doc: dict, week_id: str, trigger: st
                                 except Exception as alert_err:
                                     print(f"[Scheduler] Alert detection/send failed for {url}: {alert_err}")
 
-                                # Win email: real before/after diff against
-                                # each completed action's own baseline
-                                # (recorded the moment it was marked done),
-                                # never a guessed or predicted number —
-                                # "observed since you did X" per the spec's
-                                # honesty rules, correlation only.
-                                try:
-                                    completed_actions = biz_doc.get("completedActions") or []
-                                    current_mentions = _count_total_mentions(current_results)
-                                    win_items: list[dict] = []
-                                    actions_changed = False
-                                    for act in completed_actions:
-                                        if not isinstance(act, dict) or act.get("reported_win"):
-                                            continue
-                                        baseline = act.get("baseline_mentions")
-                                        if not isinstance(baseline, (int, float)):
-                                            continue
-                                        delta = current_mentions - int(baseline)
-                                        if delta > 0:
-                                            win_items.append({
-                                                "title": act.get("title") or "Your action",
-                                                "before": int(baseline),
-                                                "after": current_mentions,
-                                                "total": len(current_results),
-                                                "delta": delta,
-                                            })
-                                            act["reported_win"] = True
-                                            actions_changed = True
-                                    if actions_changed:
-                                        await businesses_col.update_one(
-                                            {"_id": biz_doc["_id"]},
-                                            {"$set": {"completedActions": completed_actions}},
-                                        )
-                                    if win_items:
-                                        win_user_doc = await users_col.find_one({"_id": ObjectId(user_id)}) if users_col is not None else None
-                                        if win_user_doc and win_user_doc.get("notify_scan_complete", True):
-                                            win_sent = await send_win_email(
-                                                to_email=win_user_doc.get("email", "") or biz_doc.get("user_email") or "",
-                                                name=win_user_doc.get("name", ""),
-                                                business_name=biz_doc.get("businessName") or "",
-                                                domain=target_domain,
-                                                wins=win_items,
-                                            )
-                                            print(f"[Scheduler] Win email for {url}: {'sent' if win_sent else 'not sent (SMTP unavailable)'} ({len(win_items)} win(s))")
-                                except Exception as win_err:
-                                    print(f"[Scheduler] Win detection/send failed for {url}: {win_err}")
                     except Exception as weekly_email_err:
                         print(f"[Scheduler] Weekly Search Tracker data build failed for {url}: {weekly_email_err}")
             except Exception as tracker_err:
@@ -522,21 +454,37 @@ async def _run_weekly_business_pipeline(biz_doc: dict, week_id: str, trigger: st
                 await _scan_run_set_leg(scan_run_id, "tracker", "failed", error=str(tracker_err)[:300] or "tracker run failed")
                 print(f"[Scheduler] Weekly Search Tracker re-run failed for {url}: {tracker_err}")
 
+        # the Wonder Score is worked out here, so it must come before the email that reports it
+        await _scan_run_finalize(scan_run_id)
         try:
             user_doc = await users_col.find_one({"_id": ObjectId(user_id)}) if users_col is not None else None
             if user_doc and user_doc.get("notify_scan_complete", True):
-                sent = await send_combined_weekly_email(
-                    to_email=user_doc.get("email", "") or user_mock["email"],
-                    name=user_doc.get("name", ""),
-                    business_name=business_label,
-                    domain=_normalize_site(url),
-                    scrape=result,
-                    ai_insights=ai_insights,
-                    tracker=tracker_email_data,
-                )
-                print(f"[Scheduler] Combined weekly email for {url}: {'sent' if sent else 'not sent (SMTP unavailable)'}")
+                if has_tracker_leg:
+                    sent = None
+                    if monday_checks:
+                        sent = await send_monday_email(
+                            business=biz_doc, user_doc=user_doc, scan_run_id=scan_run_id,
+                            check=monday_checks[0], previous_check=monday_checks[1],
+                        )
+                    if sent is None:
+                        # never a partial email: it goes when a retry of the check completes
+                        print(f"[Scheduler] Monday email for {url}: held, the check didn't finish")
+                    else:
+                        print(f"[Scheduler] Monday email for {url}: {'sent' if sent else 'not sent (SMTP unavailable)'}")
+                else:
+                    # no tracked questions yet: only the website scan to report
+                    sent = await send_combined_weekly_email(
+                        to_email=user_doc.get("email", "") or user_mock["email"],
+                        name=user_doc.get("name", ""),
+                        business_name=business_label,
+                        domain=_normalize_site(url),
+                        scrape=result,
+                        ai_insights=ai_insights,
+                        tracker=None,
+                    )
+                    print(f"[Scheduler] Website scan email for {url}: {'sent' if sent else 'not sent (SMTP unavailable)'}")
         except Exception as email_err:
-            print(f"[Scheduler] Failed to send combined weekly email for {url}: {email_err}")
+            print(f"[Scheduler] Failed to send the weekly email for {url}: {email_err}")
 
         # Stamped only after the pipeline above actually finished (whether
         # or not individual sub-steps like the email hit a caught error) —
@@ -545,7 +493,6 @@ async def _run_weekly_business_pipeline(biz_doc: dict, week_id: str, trigger: st
         # for this week instead of redoing it or, worse, silently never
         # getting to it because the old code just slept until next Sunday
         # regardless of whether this run actually finished.
-        await _scan_run_finalize(scan_run_id)
         if not tracker_ok:
             print(f"[Scheduler] {url}: tracker run incomplete — week {week_id} not stamped, will retry")
         elif businesses_col is not None:

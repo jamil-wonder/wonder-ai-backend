@@ -5,7 +5,16 @@ Each chunk is executed in this module namespace so existing globals, route
 decorators, startup handlers, and public API behavior stay unchanged while the
 source files remain small enough to maintain.
 """
+import sys
 from pathlib import Path
+
+# A log line must never fail a customer's check: on a console that can't encode some character
+# (Windows cp1252 and Playwright's boxed error text, 1 Dec) the character is replaced, not raised.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
 
 _CHUNK_DIR = Path(__file__).with_name("main_parts")
 _CHUNK_FILES = [
@@ -21,6 +30,7 @@ _CHUNK_FILES = [
     "part_10.py",
     "part_11.py",
     "part_12.py",
+    "part_13.py",
 ]
 
 for _chunk_file in _CHUNK_FILES:

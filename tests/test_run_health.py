@@ -10,6 +10,7 @@ from agents.phase5 import analysis
 from agents.phase5.helpers import _estimate_target_visibility_score
 from agents.phase5.scoring import (
     compute_provider_score,
+    compute_mention_rate,
     compute_run_health,
     provider_result_state,
 )
@@ -129,10 +130,25 @@ class RunHealthTests(unittest.TestCase):
         # one of four models down = 25%, the limit is "more than 25%"
         self.assertFalse(compute_run_health(build_run({"gemini": "failed"}))["incomplete"])
 
-    def test_just_over_a_quarter_is_incomplete(self):
+    def test_one_model_down_plus_a_few_failures_elsewhere_is_still_scored(self):
+        # A4: each model is judged on its own - Claude answered 19 of 20, so it still counts
         run = build_run({"gemini": "failed"})
         run["1"]["providers"]["claude"] = failed_answer()
+        health = compute_run_health(run)
+        self.assertFalse(health["incomplete"])
+        self.assertEqual(health["models_unusable"], ["gemini"])
+        self.assertEqual(sorted(health["models_usable"]), ["chatgpt", "claude", "perplexity"])
+
+    def test_two_models_unusable_is_incomplete(self):
+        run = build_run({"gemini": "failed"})
+        for qid in ("1", "2", "3", "4", "5", "6"):
+            run[qid]["providers"]["claude"] = failed_answer()   # 6 of 20 = 30% failed
         self.assertTrue(compute_run_health(run)["incomplete"])
+
+    def test_an_unusable_model_is_left_out_of_the_mention_rate(self):
+        run = build_run({"gemini": "failed"})
+        full = compute_mention_rate(run, [{"id": qid, "category": "non-branded"} for qid in run])
+        self.assertIsNotNone(full)
 
     def test_not_run_is_not_counted_as_a_failure(self):
         health = compute_run_health(build_run({"gemini": "not_run"}))

@@ -21,7 +21,7 @@ from models import ScrapeResult, Scores, ScoreBreakdown
 from agents import ai_agent
 from scraping.category import infer_category
 from scraping.locations import build_location_info, clean_addresses, find_addresses_in_text
-from scraping.naming import clean_text as clean_display_text, prefer_brand_name
+from scraping.naming import clean_text as clean_display_text, prefer_brand_name, pick_schema_name
 from scraping.schema_type import local_business_types, compute_schema_score, SCHEMA_MAX_SCORE
 
 SOCIAL_PATTERNS = {
@@ -304,9 +304,9 @@ def _parse_robots_txt_bot_access(robots_txt: str) -> Dict[str, bool]:
     def is_blocked(rules: list[tuple[str, str]]) -> bool:
         blocked = False
         for directive, path in rules:
-            if directive == "disallow" and path in ("/", ""):
+            if directive == "disallow" and path == "/":  # an empty "Disallow:" allows everything
                 blocked = True
-            elif directive == "allow" and path in ("/", ""):
+            elif directive == "allow" and path == "/":
                 blocked = False
         return blocked
 
@@ -506,11 +506,7 @@ async def scrape_website(url: str, enable_ai: bool = True, enable_deep_crawl: bo
         if name and content_attr:
             raw_meta[name] = content_attr
 
-    schema_name = None
-    for s in schemas:
-        if isinstance(s, dict):
-            if s.get('name'): schema_name = s.get('name'); break
-            if s.get('legalName'): schema_name = s.get('legalName'); break
+    schema_name = pick_schema_name(schemas)
 
     title_text = soup.title.string if soup.title else None
     h1_tag = soup.find('h1')
@@ -523,7 +519,7 @@ async def scrape_website(url: str, enable_ai: bool = True, enable_deep_crawl: bo
         title_text or 
         h1_text or ""
     )
-    business_name = re.sub(r'\s*[|\-–—]\s*.+$', '', business_name)
+    business_name = re.sub(r'\s*[|–—]\s*.+$|\s+-\s+.+$', '', business_name)
     business_name = re.sub(r'\s+(home|welcome|official site|official website)$', '', business_name, flags=re.I).strip()
     business_name = clean_display_text(business_name)
 

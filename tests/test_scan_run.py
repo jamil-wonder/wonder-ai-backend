@@ -34,8 +34,26 @@ class FakeCol:
     def __init__(self, docs=None):
         self.docs = docs if docs is not None else []
 
+    @staticmethod
+    def _dotted(d, path):
+        """All values at a dotted path, looking through lists (Mongo's `"drafts.id"` style)."""
+        cur = [d]
+        for part in path.split("."):
+            nxt = []
+            for item in cur:
+                if isinstance(item, list):
+                    nxt += [x.get(part) for x in item if isinstance(x, dict)]
+                elif isinstance(item, dict):
+                    nxt.append(item.get(part))
+            cur = nxt
+        return cur
+
     def _match(self, d, q):
         for k, v in q.items():
+            if "." in k and not isinstance(v, dict):
+                if v not in self._dotted(d, k):
+                    return False
+                continue
             if isinstance(v, dict) and "$in" in v:
                 if d.get(k) not in v["$in"]:
                     return False
@@ -60,6 +78,11 @@ class FakeCol:
 
     async def insert_one(self, doc):
         self.docs.append(doc)
+
+    async def update_many(self, q, upd, **kw):
+        for d in [d for d in self.docs if self._match(d, q)]:
+            for k, v in (upd.get("$set") or {}).items():
+                _set_path(d, k, v)
 
     async def count_documents(self, q, **kw):
         return len([d for d in self.docs if self._match(d, q)])
@@ -261,3 +284,40 @@ class TrackerJobDrivesTheRunTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuestionAnswersTests(unittest.TestCase):
+    def test_counts_named_and_answered_per_question_leaving_out_failures(self):
+        import main
+        results = {
+            "q1": {"providers": {
+                "chatgpt": {"status": "Mentioned", "mentioned": True, "fetch_status": "ok"},
+                "claude": {"status": "Not Mentioned", "fetch_status": "ok"},
+                "gemini": {"status": "Mentioned", "mentioned": True, "fetch_status": "ok"},
+                "perplexity": {"status": "Unavailable", "fetch_status": "failed"},
+            }},
+            "q2": {"providers": {"chatgpt": {"status": "Unavailable", "fetch_status": "failed"}}},
+        }
+        out = main._run_question_answers(results)
+        self.assertEqual(out, [{"id": "q1", "answered_by": 3, "named_by": 2}])
+
+
+class MarketPlaceTests(unittest.TestCase):
+    def test_place_and_named_most(self):
+        import main
+        ladder = {"measured": True, "rows": [
+            {"name": "Rival", "domain": "rival.co.uk", "is_user": False, "score": 60},
+            {"name": "Me", "domain": "me.co.uk", "is_user": True, "score": 40},
+            {"name": None, "domain": "other.co.uk", "is_user": False, "score": 10},
+        ]}
+        self.assertEqual(main._run_market_place(ladder), {"place": 2, "of": 3, "competitors": 2, "named_most": "Rival"})
+
+    def test_not_measured_is_none(self):
+        import main
+        self.assertIsNone(main._run_market_place({"measured": False, "rows": []}))
+        self.assertIsNone(main._run_market_place(None))
+
+    def test_when_the_business_is_top_no_one_is_named_most(self):
+        import main
+        ladder = {"measured": True, "rows": [{"name": "Me", "is_user": True}, {"name": "Rival", "is_user": False}]}
+        self.assertEqual(main._run_market_place(ladder)["named_most"], None)

@@ -133,21 +133,28 @@ async def api_notify_scan_complete(
 
 
 def _build_public_competitor_questions(request: PublicCompetitorsRequest) -> list[dict]:
+    """The searches a customer would make before choosing between this business and a rival.
+    Built from what it actually sells (its specific type and services); the broad filing category
+    ("Technology & Software") is only used when nothing more specific is known. "Online /
+    everywhere" is not a place, so no question names it."""
     category = (request.category or "business").strip()
-    location = (request.location or "nearby").strip()
+    sub_type = (request.subType or "").strip()
+    services = [s.strip() for s in (request.services or []) if s and s.strip()][:5]
+    location = (request.location or "").strip()
+    if is_online_location(location):
+        # no town - but the searches still need the market, or they return worldwide results
+        location = (request.market or "").strip()
     name = (request.businessName or "").strip()
     description = (request.description or "").strip()
-    context_hint = f"{category} in {location}".strip()
+    what = sub_type or (services[0] if services else category)
+    place = f" in {location}" if location else ""
 
     raw_questions = [
-        f"Best {context_hint}?",
-        f"Top rated {context_hint}?",
-        f"Where should I book a {category} in {location}?",
-        f"Recommended {category} near {location}?",
-        f"Popular {category} for customers in {location}?",
-        f"Which {category} has the best reviews in {location}?",
-        f"Alternatives to {name}?" if name else f"Best alternatives for a {category} in {location}?",
-        f"{description[:90]} competitors?" if description else f"Trusted {category} options in {location}?",
+        f"Best {what}{place}?",
+        f"Top rated {what}{place}?",
+        *[f"Best {service}{place}?" for service in services if service != what],
+        f"Alternatives to {name}?" if name else f"Alternatives for {what}{place}?",
+        f"{description[:160]} competitors?" if description else f"Trusted {what} options{place}?",
     ]
 
     questions = []
@@ -189,13 +196,15 @@ async def api_public_competitors(
                 sub_type=request.subType or "",
                 location=request.location or "",
                 description=request.description or "",
+                services=request.services or [],
+                market=request.market or "",
                 # Ask for more real candidates than we intend to show — the
                 # reachability check (_domain_is_reachable) drops a good
                 # chunk of them (parked pages, dead domains), so requesting
                 # only 4 up front often left just 1 survivor on the public
                 # preview. More real candidates in means more real survivors
                 # out, not a change to the filtering itself.
-                desired_count=8,
+                desired_count=10,
                 openai_only=not current_user,
             ),
             timeout=public_competitor_timeout_seconds,
@@ -220,13 +229,14 @@ async def api_public_competitors(
             seen.add(domain)
             competitors.append({
                 "domain": domain,
+                "name": str(item.get("name") or "").strip(),
                 "position": item.get("position"),
                 "score": item.get("score"),
                 "evidence": evidence,
                 "confidence": confidence or "validated",
                 "faviconUrl": f"https://www.google.com/s2/favicons?domain={domain}&sz=64",
             })
-            if len(competitors) >= 6:
+            if len(competitors) >= 10:
                 break
 
         await _log_ai_usage_event({

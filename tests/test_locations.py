@@ -74,7 +74,7 @@ class HtmlSourceTests(unittest.TestCase):
     def test_address_tag_with_br_lines_gets_city_from_postcode_line(self):
         html = "<footer><address>5 Stable Street<br>King's Cross<br>London<br>N1C 4AB</address></footer>"
         result = info(html=html)
-        self.assertEqual([l["label"] for l in result["locations"]], ["London, UK"])
+        self.assertEqual([l["label"] for l in result["locations"]], ["King's Cross, London, UK"])
 
     def test_us_address(self):
         result = info(html="<address>123 Main St, Austin, TX 78701</address>")

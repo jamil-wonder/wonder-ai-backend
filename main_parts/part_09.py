@@ -463,6 +463,13 @@ async def _process_phase5_job(job_doc: dict):
             except Exception as e:
                 print(f"[Phase5] final competitor fallback failed job_id={job_id}: {e}")
 
+        # The owner's own picks are who they want to be ranked against (setup says so). When they
+        # have picked any, the ladder and the stored list are exactly those - including ones no AI
+        # mentioned, which score 0 rather than vanish. With none picked, discovery is used as before.
+        chosen = await _chosen_competitors_for(job_doc.get("business_id"), deep_competitors)
+        if chosen:
+            deep_competitors = chosen
+
         processed_count = len(accumulated_results)
 
         if await _is_cancelled():
@@ -509,9 +516,9 @@ async def _process_phase5_job(job_doc: dict):
                 )
             except Exception as ladder_error:
                 print(f"[Phase5] market ladder failed job_id={job_id}: {ladder_error}")
-        ladder_by_domain = {r["domain"]: r for r in ladder["rows"]}
+        ladder_by_domain = {r["domain"] or str(r.get("name") or "").lower(): r for r in ladder["rows"]}
         for c in deep_competitors:
-            row = ladder_by_domain.get(_normalize_domain(str(c.get("domain") or ""))) if ladder["measured"] else None
+            row = ladder_by_domain.get(_normalize_domain(str(c.get("domain") or "")) or str(c.get("name") or "").lower()) if ladder["measured"] else None
             if row:
                 c["score"] = row["score"]
                 c["evidence"] = market_evidence_text(row)
@@ -575,7 +582,7 @@ async def _process_phase5_job(job_doc: dict):
                     ],
                     key=lambda item: float(item.get("score") or 0),
                     reverse=True,
-                )[:4]
+                )[:5]
             ]
             await _upsert_user_business(
                 current_user={"id": job_doc.get("user_id"), "email": job_doc.get("user_email")} if job_doc.get("user_id") else None,

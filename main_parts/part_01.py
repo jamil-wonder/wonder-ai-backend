@@ -41,8 +41,9 @@ from models import (
     CompetitorTrackingRunResponse,
     CompetitorTrackingStatusResponse,
 )
-from agents.phase5.question_profile import question_profile, uses_location
-from agents.phase5.market import build_ladder as build_market_ladder, evidence_text as market_evidence_text
+from agents.phase5.question_profile import is_online_location, question_profile, uses_location
+from agents.plan.engine import placeholders as plan_placeholders
+from agents.phase5.market import build_ladder as build_market_ladder, chosen_competitors, evidence_text as market_evidence_text
 from scraping.scraper import scrape_website, get_grade
 from report_selection import pick_previous_score, pick_previous_tracker_job_id
 from blog_claims import build_fact_pack
@@ -240,7 +241,10 @@ notifications_col = None
 public_scan_leads_col = None
 manual_run_requests_col = None
 scan_runs_col = None
+weekly_plans_col = None
+quote_enquiries_col = None
 contact_submissions_col = None
+model_health_col = None
 try:
     mongo_client = AsyncIOMotorClient(MONGO_URL, serverSelectionTimeoutMS=5000)
     # MONGODB_DB lets a developer machine use its own database so its jobs are
@@ -259,6 +263,7 @@ try:
     analytics_snapshots_col = db.get_collection("analytics_snapshots")
     phase5_jobs_col = db.get_collection("phase5_jobs")
     ai_usage_col = db.get_collection("ai_usage_events")
+    model_health_col = db.get_collection("model_health")
     user_history_meta_col = db.get_collection("user_history_meta")
     public_rate_limits_col = db.get_collection("public_rate_limits")
     email_verifications_col = db.get_collection("email_verifications")
@@ -267,6 +272,8 @@ try:
     public_scan_leads_col = db.get_collection("public_scan_leads")
     manual_run_requests_col = db.get_collection("manual_run_requests")
     scan_runs_col = db.get_collection("scan_runs")
+    weekly_plans_col = db.get_collection("weekly_plans")
+    quote_enquiries_col = db.get_collection("quote_enquiries")
     contact_submissions_col = db.get_collection("contact_submissions")
 except Exception as e:
     print(f"[API] Error connecting to MongoDB: {type(e).__name__}")
@@ -2016,6 +2023,10 @@ class PublicCompetitorsRequest(BaseModel):
     subType: str | None = None
     location: str | None = None
     description: str | None = None
+    # what the owner wants to be found for - the best clue to who really competes with them
+    services: list[str] | None = None
+    # the country the website itself says it serves - used when the business has no town ("online")
+    market: str | None = None
 
 
 class PublicCompetitorsResponse(BaseModel):

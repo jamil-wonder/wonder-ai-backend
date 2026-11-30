@@ -53,7 +53,7 @@ FAMILIES: dict[str, dict] = {
         "hospitality_words_ok": False,
         "location_mode": "required",
         "intents": ["specialisms and treatments", "qualifications and registration", "fees and insurance", "waiting times and availability", "patient reviews and trust", "comparison of clinics"],
-        "example": "Which dental clinic in Dhaka offers emergency appointments?",
+        "example": "Which dental clinic in Manchester offers emergency appointments?",
     },
     "professional": {
         "terms": "solicitor lawyer attorney accountant firm advisor adviser consultant agency".split(),

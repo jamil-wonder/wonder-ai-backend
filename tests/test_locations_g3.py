@@ -100,7 +100,7 @@ class SavingTests(unittest.IsolatedAsyncioTestCase):
         biz = FakeCol([existing] if existing else [])
         user = {"id": "u1", "email": "a@b.co"}
         with mock.patch.object(main, "businesses_col", biz):
-            await main._upsert_user_business(current_user=user, url="https://x.co.uk", location=location, location_postcode=postcode, business_name="X")
+            await main._upsert_user_business(current_user=user, url="https://x.co.uk", location=location, location_postcode=postcode, business_name="X", allow_create=True)
         return biz.docs[0] if biz.docs else None
 
     async def test_new_location_is_title_cased_and_stored_structured(self):

@@ -18,6 +18,8 @@ from .question_profile import is_online_location, natural_terms, question_profil
 def _clean_question(value: str) -> str:
     text = re.sub(r"\s+", " ", str(value or "").strip())
     text = re.sub(r"^[\-\*\d\.\)\s]+", "", text).strip()
+    # nobody asks about "London, UK steakhouses": the writer sometimes adds the country back
+    text = re.sub(r"(?<=[A-Za-z]),\s*(?:UK|United Kingdom)\b,?(?=\s|[?.]|$)", "", text)
     if text and text[0].isalpha():
         text = text[0].upper() + text[1:]
     return text if not text or text.endswith("?") else f"{text}?"
@@ -108,6 +110,15 @@ def verbatim_category_label(text: str, category: str, services: list[str]) -> bo
     if label in {_text(item).lower() for item in services}:
         return False
     return label in _text(text).lower()
+
+
+_HOME_COUNTRY = re.compile(r"(?:\s*,\s*(?:UK|U\.K\.|United Kingdom|GB))+\s*$", re.I)
+
+
+def spoken_place(location: str) -> str:
+    """The place as a customer would say it: "London, UK" -> "London". Only the home-market
+    country is dropped - elsewhere it is part of telling places apart ("Paris, France")."""
+    return _HOME_COUNTRY.sub("", _text(location)) or _text(location)
 
 
 def spread_local_over_locations(local_items: list[str], primary: str, extras: list[str]) -> list[str]:
@@ -270,7 +281,7 @@ async def generate_preview_questions(
 
     brand_name = _text(ctx.get("name"))
     category = _text(ctx.get("category"))
-    location = _text(ctx.get("location"))
+    location = spoken_place(ctx.get("location"))
     description = _text(ctx.get("description"))
     services = ctx.get("services") if isinstance(ctx.get("services"), list) else []
     services = [_text(item) for item in services if _text(item)][:8]
@@ -352,7 +363,7 @@ async def generate_brand_questions(
 
     brand_name = _text(ctx.get("name"))
     category = _text(ctx.get("category"))
-    location = _text(ctx.get("location"))
+    location = spoken_place(ctx.get("location"))
     description = _text(ctx.get("description"))
     services = ctx.get("services") if isinstance(ctx.get("services"), list) else []
     services = [_text(item) for item in services if _text(item)][:10]
@@ -528,17 +539,64 @@ Return ONLY valid JSON:
     blocked_tokens, blocked_phrases, blocked_domain = _extract_brand_terms(url, ctx)
     blocked_tokens.add(_normalize_domain(brand_name))
 
-    # More real attempts, not a synthetic fill-in — this only costs extra
-    # time on the runs that are already retrying because a category came up
-    # short; a run that succeeds on attempt 1 still returns on attempt 1.
-    perplexity_attempts = 3
-    openai_attempts = 3
-    quality_attempts = perplexity_attempts + openai_attempts
-    last_counts = {"branded": 0, "nonBranded": 0, "localSeo": 0, "broadSeo": 0}
-    best_branded: list[str] = []
-    best_non_branded: list[str] = []
-    best_local_seo: list[str] = []
-    best_broad_seo: list[str] = []
+    targets = {"branded": branded_target, "nonBranded": non_branded_target, "localSeo": local_seo_target, "broadSeo": broad_seo_target}
+    total_target = sum(targets.values())
+
+    def _valid(group: str, text: str) -> bool:
+        """The same per-group checks as always - one place, so a top-up attempt is held to the same rules."""
+        if _is_low_quality_query(re.sub(re.escape(brand_name), "", text, flags=re.IGNORECASE) if group == "branded" else text):
+            return False
+        if violates_profile(text, profile) or _bad_wording(text):
+            return False
+        if group == "branded":
+            if not _includes_brand(text, brand_name):
+                return False
+            return bool(use_loc and _includes_location(text, location)) or _includes_category_or_service(text, category, match_services)
+        if _is_branded_question(text, blocked_tokens, blocked_phrases, blocked_domain):
+            return False
+        if not _includes_category_or_service(text, category, match_services):
+            return False
+        if group == "nonBranded" and place_bound and not _includes_location(text, location):
+            return False
+        if group == "localSeo" and use_loc and not _includes_location(text, location):
+            return False
+        return True
+
+    # Phase 1 fix 1 (brief, 29 Nov): every valid question from EVERY attempt is kept, per group,
+    # so a later attempt only has to supply what is still missing. Before, each attempt was judged
+    # on its own and the best single attempt per group won - a group one short on every attempt
+    # stayed one short and the customer got 19 and was told to write one themselves.
+    pools: dict[str, list[str]] = {g: [] for g in targets}
+    seen: set[str] = set()
+
+    def _absorb(raw_groups: dict[str, list]) -> None:
+        for group, raw_items in raw_groups.items():
+            for item in raw_items:
+                text = _clean_question(item)
+                key = text.lower().rstrip("?.!")
+                if len(text) < 12 or key in seen or not _valid(group, text):
+                    continue
+                seen.add(key)
+                pools[group].append(text)
+
+    def _pick_local(candidates: list[str]) -> list[str]:
+        # "Best <category> in <location>?" candidates first, up to the quota, then any other valid ones
+        picked = [t for t in candidates if _matches_best_in_location_pattern(t, category, location, match_services)][:local_pattern_min]
+        for t in candidates:
+            if len(picked) >= local_seo_target:
+                break
+            if t not in picked:
+                picked.append(t)
+        return picked
+
+    def _local_pattern_count() -> int:
+        return sum(1 for t in pools["localSeo"] if _matches_best_in_location_pattern(t, category, location, match_services))
+
+    def _shortfall() -> dict[str, int]:
+        return {g: max(0, targets[g] - len(pools[g])) for g in targets}
+
+    def _complete() -> bool:
+        return not any(_shortfall().values()) and _local_pattern_count() >= local_pattern_min
 
     def _format_result(
         branded_items: list[str],
@@ -553,6 +611,7 @@ Return ONLY valid JSON:
             "broadSeo": broad_seo_items,
         }
         extras = business_context.get("extraLocations") if isinstance(business_context, dict) else None
+        extras = [spoken_place(e) for e in extras] if isinstance(extras, list) else extras
         if use_loc and isinstance(extras, list) and extras:
             local_seo_items = spread_local_over_locations(local_seo_items, location, extras)
             groups["localSeo"] = local_seo_items
@@ -561,19 +620,28 @@ Return ONLY valid JSON:
             return {"questions": flat, "questionGroups": groups}
         return flat
 
+    group_names = {"branded": "branded", "nonBranded": "non-branded", "localSeo": "local SEO", "broadSeo": "broad SEO"}
+    perplexity_attempts = 3
+    openai_attempts = 3
+    quality_attempts = perplexity_attempts + openai_attempts
+
     for attempt in range(1, quality_attempts + 1):
         provider_name = "perplexity" if attempt <= perplexity_attempts else "openai"
         prompt = base_prompt
         if attempt > 1:
+            short = _shortfall()
+            still_needed = ", ".join(f"{n} more {group_names[g]}" for g, n in short.items() if n) or "none"
+            accepted = "\n".join(f"- {t}" for g in targets for t in pools[g])
             prompt += (
-                f"\n\nThe previous output failed validation. Regenerate a larger candidate pool with exactly "
-                f"{candidate_counts['branded']} branded, {candidate_counts['nonBranded']} non-branded, "
-                f"{candidate_counts['localSeo']} local SEO, and {candidate_counts['broadSeo']} broad SEO candidates. "
+                "\n\nSome questions are already accepted (listed below) - do not repeat or lightly reword them. "
+                f"Still needed: {still_needed}. Return a fresh candidate pool in the same JSON shape, "
+                "putting most of your effort into the groups that are still short.\n"
+                f"Already accepted:\n{accepted if accepted else '- none'}\n"
                 + (
                     f"Keep the exact location \"{location}\" in every local SEO question. "
-                    f"Remember: at least {local_pattern_min} of the local_seo_queries MUST be the classic "
-                    f"\"Best {category} in {location}?\" shape (real category/service wording, exact location) - "
-                    f"this attempt was short on that pattern last time, so include more of them, not fewer."
+                    f"At least {local_pattern_min} accepted local SEO questions must be the classic "
+                    f"\"Best {category} in {location}?\" shape (real category/service wording, exact location); "
+                    f"{_local_pattern_count()} are so far."
                     if use_loc else
                     "Keep every question specific to this kind of business and its services, with no place names."
                 )
@@ -604,168 +672,55 @@ Return ONLY valid JSON:
             continue
 
         raw_branded, raw_non_branded, raw_local_seo, raw_broad_seo = _extract_query_groups(response)
+        _absorb({"branded": raw_branded, "nonBranded": raw_non_branded, "localSeo": raw_local_seo, "broadSeo": raw_broad_seo})
 
-        branded: list[str] = []
-        non_branded: list[str] = []
-        local_seo: list[str] = []
-        broad_seo: list[str] = []
-        seen: set[str] = set()
-
-        for item in raw_branded:
-            text = _clean_question(item)
-            key = text.lower().rstrip("?.!")
-            if len(text) < 12 or key in seen:
-                continue
-            quality_text = re.sub(re.escape(brand_name), "", text, flags=re.IGNORECASE)
-            if _is_low_quality_query(quality_text) or violates_profile(text, profile) or _bad_wording(text):
-                continue
-            if not _includes_brand(text, brand_name):
-                continue
-            if not (use_loc and _includes_location(text, location)) and not _includes_category_or_service(text, category, match_services):
-                continue
-            seen.add(key)
-            branded.append(text)
-            if len(branded) == branded_target:
-                break
-
-        for item in raw_non_branded:
-            text = _clean_question(item)
-            key = text.lower().rstrip("?.!")
-            if len(text) < 12 or key in seen:
-                continue
-            if _is_low_quality_query(text) or violates_profile(text, profile) or _bad_wording(text):
-                continue
-            if _is_branded_question(text, blocked_tokens, blocked_phrases, blocked_domain):
-                continue
-            if not _includes_category_or_service(text, category, match_services):
-                continue
-            if place_bound and not _includes_location(text, location):
-                continue
-            seen.add(key)
-            non_branded.append(text)
-            if len(non_branded) == non_branded_target:
-                break
-
-        # Two passes so a pattern-matching candidate can never get crowded
-        # out just because it happened to appear later in the AI's raw
-        # output than local_seo_target other valid-but-non-pattern
-        # candidates. Pass 1 fills the local_pattern_min quota from real
-        # "Best <category> in <location>?" candidates only; pass 2 fills
-        # whatever's left with any other valid local-intent candidate
-        # (pattern-matching ones included, since they're valid too).
-        valid_local_candidates: list[str] = []
-        for item in raw_local_seo:
-            text = _clean_question(item)
-            key = text.lower().rstrip("?.!")
-            if len(text) < 12 or key in seen:
-                continue
-            if _is_low_quality_query(text) or violates_profile(text, profile) or _bad_wording(text):
-                continue
-            if _is_branded_question(text, blocked_tokens, blocked_phrases, blocked_domain):
-                continue
-            if use_loc and not _includes_location(text, location):
-                continue
-            if not _includes_category_or_service(text, category, match_services):
-                continue
-            seen.add(key)
-            valid_local_candidates.append(text)
-
-        for text in valid_local_candidates:
-            if len(local_seo) >= local_pattern_min:
-                break
-            if _matches_best_in_location_pattern(text, category, location, match_services):
-                local_seo.append(text)
-
-        for text in valid_local_candidates:
-            if len(local_seo) >= local_seo_target:
-                break
-            if text not in local_seo:
-                local_seo.append(text)
-
-        local_pattern_count = sum(
-            1 for text in local_seo if _matches_best_in_location_pattern(text, category, location, match_services)
-        )
-
-        for item in raw_broad_seo:
-            text = _clean_question(item)
-            key = text.lower().rstrip("?.!")
-            if len(text) < 12 or key in seen:
-                continue
-            if _is_low_quality_query(text) or violates_profile(text, profile) or _bad_wording(text):
-                continue
-            if _is_branded_question(text, blocked_tokens, blocked_phrases, blocked_domain):
-                continue
-            if not _includes_category_or_service(text, category, match_services):
-                continue
-            seen.add(key)
-            broad_seo.append(text)
-            if len(broad_seo) == broad_seo_target:
-                break
-
-        last_counts = {"branded": len(branded), "nonBranded": len(non_branded), "localSeo": len(local_seo), "broadSeo": len(broad_seo)}
-        if len(branded) > len(best_branded):
-            best_branded = branded[:]
-        if len(non_branded) > len(best_non_branded):
-            best_non_branded = non_branded[:]
-        # Prefer whichever attempt clears the pattern quota first, then
-        # whichever simply has more items — a fuller list that's short on
-        # the required "Best X in Y" shape isn't actually the better result.
-        best_local_pattern_count = sum(
-            1 for text in best_local_seo if _matches_best_in_location_pattern(text, category, location, match_services)
-        )
-        local_is_better = (
-            min(local_pattern_count, local_pattern_min) > min(best_local_pattern_count, local_pattern_min)
-            or (
-                min(local_pattern_count, local_pattern_min) == min(best_local_pattern_count, local_pattern_min)
-                and len(local_seo) > len(best_local_seo)
+        # The "Best X in Y" quota is a preference, not a requirement: once every group is full it gets at
+        # most one more try. Seen live (30 Nov): all groups full on attempt 3, then 3 more calls (~1 min)
+        # spent chasing a pattern that never matched.
+        if _complete() or (not any(_shortfall().values()) and attempt >= 2):
+            return _format_result(
+                pools["branded"][:branded_target],
+                pools["nonBranded"][:non_branded_target],
+                _pick_local(pools["localSeo"]),
+                pools["broadSeo"][:broad_seo_target],
             )
-        )
-        if local_is_better:
-            best_local_seo = local_seo[:]
-        if len(broad_seo) > len(best_broad_seo):
-            best_broad_seo = broad_seo[:]
 
-        local_seo_ok = len(local_seo) == local_seo_target and local_pattern_count >= local_pattern_min
-        if len(branded) == branded_target and len(non_branded) == non_branded_target and local_seo_ok and len(broad_seo) == broad_seo_target:
-            return _format_result(branded, non_branded, local_seo, broad_seo)
-
+        short = _shortfall()
         print(
             "[Phase5] advanced question-gen retry "
-            f"provider={provider_name} attempt={attempt}/{quality_attempts} branded={len(branded)}/{branded_target} "
-            f"non_branded={len(non_branded)}/{non_branded_target} "
-            f"local_seo={len(local_seo)}/{local_seo_target} (pattern {local_pattern_count}/{local_pattern_min}) "
-            f"broad_seo={len(broad_seo)}/{broad_seo_target}"
+            f"provider={provider_name} attempt={attempt}/{quality_attempts} "
+            + " ".join(f"{g}={len(pools[g])}/{targets[g]}" for g in targets)
+            + f" (local pattern {_local_pattern_count()}/{local_pattern_min}) short={short}"
         )
 
-    # No hardcoded/templated fallback questions, for any category — every
-    # question a customer sees must come from the AI actually reasoning
-    # about this business, never a fill-in-the-blank template standing in
-    # for a real one. If validation kept rejecting the AI's candidates for
-    # a category, the honest result is fewer real questions in that
-    # category, not a synthetic one dressed up to look real.
-    final_branded = best_branded[:branded_target]
-    final_non_branded = best_non_branded[:non_branded_target]
-    final_local_seo = best_local_seo[:local_seo_target]
-    final_broad_seo = best_broad_seo[:broad_seo_target]
-
-    total_generated = len(final_branded) + len(final_non_branded) + len(final_local_seo) + len(final_broad_seo)
-    if total_generated > 0:
-        final_local_pattern_count = sum(
-            1 for text in final_local_seo if _matches_best_in_location_pattern(text, category, location, match_services)
+    # No templated fill-ins - every question comes from the AI reasoning about this business.
+    # If a group still came up short after every attempt, the set is completed from the other
+    # groups' spare VALID questions (each keeps its real group), so the customer always gets
+    # exactly the number asked for. Only when there are not enough valid questions at all does
+    # this fail - with an error the screen turns into "try again", never a short list.
+    final = {
+        "branded": pools["branded"][:branded_target],
+        "nonBranded": pools["nonBranded"][:non_branded_target],
+        "localSeo": _pick_local(pools["localSeo"]),
+        "broadSeo": pools["broadSeo"][:broad_seo_target],
+    }
+    missing = total_target - sum(len(v) for v in final.values())
+    if missing > 0:
+        for group in ("nonBranded", "localSeo", "broadSeo", "branded"):
+            spare = [t for t in pools[group] if t not in final[group]]
+            while spare and missing > 0:
+                final[group].append(spare.pop(0))
+                missing -= 1
+    if missing > 0:
+        raise ValueError(
+            f"Question generation could only write {total_target - missing} usable questions out of {total_target}. "
+            "Please try again in a minute."
         )
-        print(
-            "[Phase5] advanced question-gen completed with validated output "
-            f"branded={len(final_branded)}/{branded_target} "
-            f"non_branded={len(final_non_branded)}/{non_branded_target} "
-            f"local_seo={len(final_local_seo)}/{local_seo_target} (pattern {final_local_pattern_count}/{local_pattern_min}) "
-            f"broad_seo={len(final_broad_seo)}/{broad_seo_target}"
-        )
-        return _format_result(final_branded, final_non_branded, final_local_seo, final_broad_seo)
-
-    raise ValueError(
-        "Question generation failed validation. The AI provider did not return any usable prompts. "
-        "Please improve the saved business name, category, and location, then retry."
+    print(
+        "[Phase5] advanced question-gen completed after all attempts "
+        + " ".join(f"{g}={len(final[g])}/{targets[g]}" for g in targets)
     )
+    return _format_result(final["branded"], final["nonBranded"], final["localSeo"], final["broadSeo"])
 
 
 def accept_rewrite(original: str, rewritten: str, brand_name: str, location: str, branded: bool) -> str | None:
@@ -832,7 +787,7 @@ async def suggest_extra_questions(
     ctx = business_context or {}
     brand = _text(ctx.get("name"))
     category = _text(ctx.get("category"))
-    location = _text(ctx.get("location"))
+    location = spoken_place(ctx.get("location"))
     description = _text(ctx.get("description"))
     services = [_text(x) for x in (ctx.get("services") or []) if _text(x)][:8] if isinstance(ctx.get("services"), list) else []
     if not brand or not category:

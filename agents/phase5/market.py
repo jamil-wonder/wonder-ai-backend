@@ -26,11 +26,62 @@ def _domains(pdata: dict) -> set[str]:
     return out
 
 
+MAX_CHOSEN = 5  # the setup screen's limit
+
+
+def chosen_competitors(chosen: list | None, known: list | None) -> list[dict]:
+    """The competitors the OWNER picked, as ladder entries [{domain, name, ...}] - [] if they picked none.
+
+    `chosen` is what the profile stores: websites, or just names typed by hand. `known` is anything
+    that may hold the real name for a website (saved suggestions, this run's discoveries): answers
+    name a business by its name, which is often not its web address ("LocoShop" lives on
+    quicklyservices.com)."""
+    names: dict[str, str] = {}
+    domains_by_name: dict[str, str] = {}
+    for item in known or []:
+        if not isinstance(item, dict):
+            continue
+        d = _normalize_domain(str(item.get("domain") or item.get("url") or ""))
+        name = str(item.get("name") or "").strip()
+        if d and name and _normalize_domain(name) != d:
+            names.setdefault(d, name)
+            domains_by_name.setdefault(name.lower(), d)
+    out: list[dict] = []
+    seen: set[str] = set()
+    for raw in chosen or []:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        if "." in value and " " not in value:
+            domain = _normalize_domain(value)
+            name = names.get(domain)
+        else:
+            domain = domains_by_name.get(value.lower(), "")
+            name = value
+        key = domain or value.lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "domain": domain,
+            "url": f"https://{domain}/" if domain else "",
+            "name": name or domain,
+            "position": None,
+            "score": None,
+            "evidence": "",
+            "confidence": "chosen",
+        })
+        if len(out) >= MAX_CHOSEN:
+            break
+    return out
+
+
 def competitor_mentioned(pdata: dict, domain: str, name: str | None) -> bool:
     """Named in the answer text, or cited / suggested as a source."""
     d = _normalize_domain(domain)
     if not d:
-        return False
+        # typed by hand as a name only: it can only be named, never cited
+        return bool(name) and _named_in_answer(pdata.get("llm_response") or "", "", name)[0]
     if _named_in_answer(pdata.get("llm_response") or "", d, name)[0]:
         return True
     return any(s == d or s.endswith("." + d) for s in _domains(pdata))
@@ -93,7 +144,7 @@ def build_ladder(results: dict, questions: list | None, target_domain: str, targ
         rows.append({"domain": _normalize_domain(target_domain), "name": target_name, "is_user": True, **target})
     for c in competitors or []:
         d = _normalize_domain(str((c or {}).get("domain") or ""))
-        if not d or d == _normalize_domain(target_domain):
+        if (not d and not str((c or {}).get("name") or "").strip()) or (d and d == _normalize_domain(target_domain)):
             continue
         m = measure_business(results, questions, lambda p, d=d, n=c.get("name"): competitor_mentioned(p, d, n))
         if m["score"] is not None:

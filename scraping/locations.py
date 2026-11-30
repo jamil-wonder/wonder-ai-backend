@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 _UK_PC = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[ABD-HJLNP-UW-Z]{2})\b", re.I)
+_LONDON_POSTCODE = re.compile(r"^(?:EC|WC|NW|SE|SW|E|N|W)\d")
 _US_ZIP = re.compile(r"\b([A-Z]{2})\s+(\d{5})(?:-\d{4})?\b")
 _AU_PC = re.compile(r"\b(NSW|VIC|QLD|WA|SA|TAS|ACT|NT)\s+(\d{4})\b")
 _CA_PC = re.compile(r"\b([ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z])\s*(\d[ABCEGHJ-NPRSTV-Z]\d)\b", re.I)
@@ -168,7 +169,7 @@ def _clean_city(value: Any) -> str:
     lowered = text.lower()
     if lowered in _CITY_ALIASES:
         return _CITY_ALIASES[lowered]
-    if lowered in _NOT_A_CITY:
+    if lowered in _NOT_A_CITY or (len(lowered) > 3 and lowered in _COUNTRY_ALIASES and lowered != "singapore"):
         return ""
     tokens = [t for t in re.split(r"[\s\-]+", lowered) if t]
     if not tokens or len(tokens) > 6 or not (2 <= len(text) <= 45):
@@ -310,8 +311,19 @@ def _parse_free_text(raw: Any) -> Optional[Dict[str, str]]:
 
     if not city:
         return None
+    area = ""
+    if _LONDON_POSTCODE.match(postal) and country == "UK":
+        if city != "London":
+            # these postcode areas are all London: what was read as the town is a district of it
+            area, city, city_index = city, "London", city_index + 1
+        elif city_index > 0:
+            area = _clean_city(parts[city_index - 1])  # "..., Soho, London" ("" for a street)
+        if area.lower() == "city":
+            area = "City of London"
+        if area == "London":
+            area = ""
     street = ", ".join(parts[:city_index]).strip(" ,")
-    return {"street": street, "city": city, "region": region, "postal": postal, "country": country, "full": _clean_address_string(raw)}
+    return {"street": street, "city": city, "area": area, "region": region, "postal": postal, "country": country, "full": _clean_address_string(raw)}
 
 
 def _has_evidence(parsed: Dict[str, str]) -> bool:
@@ -561,7 +573,7 @@ def _text_candidates(soups: Iterable[Any]) -> List[Dict[str, Any]]:
                 continue
             previous = lines[index - 1] if index > 0 else ""
             combined = line
-            if previous and len(previous) <= 90 and (previous[:1].isdigit() or previous.split(" ")[-1].lower().strip(".,") in _STREET_SUFFIXES):
+            if previous and len(previous) <= 90 and not _PHONE.search(previous) and (previous[:1].isdigit() or previous.split(" ")[-1].lower().strip(".,") in _STREET_SUFFIXES):
                 combined = f"{previous}, {line}"
             parsed = _parse_free_text(combined)
             if parsed and parsed["postal"]:
@@ -569,6 +581,38 @@ def _text_candidates(soups: Iterable[Any]) -> List[Dict[str, Any]]:
             if len(out) >= 12:
                 return out
     return out
+
+
+_PLACE_LINE = re.compile(r"^([^,\d|:]{2,40}),\s*([A-Za-z][A-Za-z .]{1,25})$")
+
+
+def _place_line_candidates(soups: Iterable[Any], country_hint: str) -> List[Dict[str, Any]]:
+    """A line that is nothing but "Town, Country" (an about or contact page card).
+
+    Guarded against places a page merely mentions: the country must match the one the
+    site's phone number or domain points to; with no such hint, only a single such
+    place is trusted."""
+    found: Dict[str, Dict[str, Any]] = {}
+    for soup in soups:
+        try:
+            lines = [ln.strip(" .") for ln in soup.get_text("\n").splitlines()]
+        except Exception:
+            continue
+        for line in lines:
+            match = _PLACE_LINE.match(line) if 5 <= len(line) <= 60 else None
+            if not match:
+                continue
+            country = _normalize_country(match.group(2), structured=False)
+            city = _clean_city(match.group(1))
+            if not country or not city or (country_hint and country != country_hint):
+                continue
+            found.setdefault(f"{city.lower()}|{country}", {
+                "full": line, "city": city, "region": "", "postal": "", "country": country, "street": "",
+                "source": "text", "confidence": "low", "name": "",
+            })
+    if not found or len(found) > (3 if country_hint else 1):
+        return []
+    return list(found.values())
 
 
 def _extra_candidates(extra_addresses: Iterable[str]) -> List[Dict[str, Any]]:
@@ -632,6 +676,8 @@ def build_location_info(
         candidates.extend(_text_candidates(soups))
     if not _has_city(candidates):
         candidates.extend(_extra_candidates(extra_addresses))
+    if not _has_city(candidates):
+        candidates.extend(_place_line_candidates(soups, _infer_country([], page_url, phones)))
 
     if not _has_city(candidates):
         heading_texts: List[str] = list(headline_texts)
@@ -647,17 +693,26 @@ def build_location_info(
         if candidate.get("city") and not candidate.get("country") and inferred:
             candidate["country"] = inferred
 
+    # the same address written twice, once with its district and once without, is one place;
+    # and "London" on its own adds nothing once the districts are known
+    area_by_postal = {c["postal"]: c["area"] for c in candidates if c.get("area") and c.get("postal")}
+    for candidate in candidates:
+        if not candidate.get("area") and candidate.get("postal") in area_by_postal:
+            candidate["area"] = area_by_postal[candidate["postal"]]
+    with_area = {c["city"] for c in candidates if c.get("area") and c.get("city")}
+
     groups: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     for index, candidate in enumerate(candidates):
         city = candidate.get("city")
-        if not city:
+        if not city or (city in with_area and not candidate.get("area") and not candidate.get("postal")):
             continue
-        key = f"{city.lower()}|{(candidate.get('country') or '').lower()}"
+        area = candidate.get("area") or ""
+        key = f"{area.lower()}|{city.lower()}|{(candidate.get('country') or '').lower()}"
         group = groups.get(key)
         if group is None:
             group = groups[key] = {
-                "city": city, "region": candidate.get("region") or "", "country": candidate.get("country") or "",
+                "city": city, "area": area, "region": candidate.get("region") or "", "country": candidate.get("country") or "",
                 "members": [], "first": index,
             }
             order.append(key)
@@ -678,10 +733,13 @@ def build_location_info(
         region = next((m.get("region") for m in members if m.get("region")), "")
         postal = next((m.get("postal") for m in members if m.get("postal")), "")
         label = _format_label(group["city"], region, group["country"])
+        if group["area"]:
+            label = f"{group['area']}, {label}"
         locations.append({
             "id": _slug(label),
             "label": label,
             "city": group["city"],
+            "area": group["area"],
             "region": region,
             "country": group["country"],
             "address": addresses[0] if addresses else "",
@@ -847,6 +905,9 @@ def parse_location_input(value: Any, postcode: Any = "") -> Dict[str, str]:
         if c:
             country = c
             parts = parts[:-1]
+            # "Bangladesh, Bangladesh" / "London, UK, United Kingdom": the same country twice is still no town
+            while parts and _normalize_country(parts[-1], structured=True) == c:
+                parts = parts[:-1]
     # a US state code between city and country
     if country == "US" and len(parts) >= 2 and parts[-1].upper() in _US_STATES:
         parts = parts[:-1]

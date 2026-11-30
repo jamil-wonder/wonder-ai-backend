@@ -681,3 +681,62 @@ async def api_phase5_suggest_questions(
     }
     questions = await suggest_extra_questions(context, [str(q)[:300] for q in req.existing[:60]], count=6)
     return {"success": True, "questions": questions}
+
+
+# ---------------------------------------------------------------------------
+# Admin: are the four AI models working, and in what condition?
+# ---------------------------------------------------------------------------
+_MODEL_CHECK_MIN_GAP_SECONDS = 20
+_model_check_last_at = 0.0
+
+
+async def _model_health_payload(live_by_provider: dict | None) -> dict:
+    from utils import model_health as mh
+
+    jobs = []
+    if phase5_jobs_col is not None:
+        cutoff = (datetime.utcnow() - timedelta(days=7)).isoformat() + "Z"
+        cursor = phase5_jobs_col.find(
+            {"job_type": "core", "model": "multi", "status": {"$in": ["completed", "incomplete"]}, "created_at": {"$gte": cutoff}},
+            {"results": 1, "created_at": 1, "updated_at": 1},
+        ).sort("created_at", -1).limit(30)
+        jobs = await cursor.to_list(length=30)
+    cards = [mh.build_card(p, (live_by_provider or {}).get(p), jobs) for p in mh.PROVIDERS]
+    return {"success": True, "checked_jobs": len(jobs), "window_days": 7, "models": cards}
+
+
+async def _stored_live_checks() -> dict:
+    if model_health_col is None:
+        return {}
+    out = {}
+    async for doc in model_health_col.find({}):
+        doc.pop("_id", None)
+        out[doc.get("provider")] = doc
+    return out
+
+
+@app.get("/api/admin/model-health")
+async def admin_model_health(admin: dict = Depends(get_current_admin_user)):
+    """The last live check (if any) plus how the real answers have gone in the last 7 days. Makes no AI calls."""
+    return await _model_health_payload(await _stored_live_checks())
+
+
+@app.post("/api/admin/model-health/check")
+async def admin_model_health_check(admin: dict = Depends(get_current_admin_user)):
+    """Run a live check now: a few tiny real calls to each model. At most one every 20 seconds."""
+    global _model_check_last_at
+    import time as _time
+    from utils import model_health as mh
+
+    now = _time.time()
+    if now - _model_check_last_at < _MODEL_CHECK_MIN_GAP_SECONDS:
+        return {**(await _model_health_payload(await _stored_live_checks())), "throttled": True}
+    _model_check_last_at = now
+    live = await mh.live_check_all()
+    if model_health_col is not None:
+        for provider, doc in live.items():
+            try:
+                await model_health_col.replace_one({"provider": provider}, doc, upsert=True)
+            except Exception as e:
+                print(f"[ModelHealth] could not store the check for {provider}: {e}")
+    return await _model_health_payload(live)
