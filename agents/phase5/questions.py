@@ -11,8 +11,32 @@ from .helpers import (
     _normalize_domain,
     _safe_json_parse,
 )
-from .providers import _call_openai_chat_json, _call_perplexity_with_retry
+from .providers import Phase5RateLimitError, _call_openai_chat_json, _call_perplexity_with_retry
 from .question_profile import is_online_location, natural_terms, question_profile, uses_location, violates_profile
+
+
+_SAME_WORDS_IGNORE = {
+    "the", "and", "for", "with", "that", "this", "what", "which", "where", "who", "how", "are", "there", "does", "can",
+    "best", "good", "any", "some", "from", "into", "your", "you", "our", "its", "near", "about", "most", "options",
+}
+
+
+def _content_words(text: str, ignore: set[str]) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", str(text or "").lower().replace("’", "").replace("'", ""))
+    return {w.rstrip("s") for w in words if len(w) > 2 and w not in _SAME_WORDS_IGNORE and w not in ignore}
+
+
+def near_duplicate(text: str, accepted: list[str], ignore: set[str]) -> bool:
+    """Two questions on the same words are one question asked twice: it wastes one of the 20.
+    The business's name and place are left out, since every local question shares them."""
+    mine = _content_words(text, ignore)
+    if len(mine) < 4:
+        return False
+    for other in accepted:
+        theirs = _content_words(other, ignore)
+        if len(theirs) >= 4 and len(mine & theirs) / min(len(mine), len(theirs)) >= 0.8:
+            return True
+    return False
 
 
 def _clean_question(value: str) -> str:
@@ -419,7 +443,10 @@ async def generate_brand_questions(
         ]
     ).strip()
     intent_text = "; ".join(profile["intents"])
-    place_bound = use_loc and profile["location_mode"] == "required"
+    # brief: every question must be one a business can win. A local business can't win a question
+    # that names no place ("which boutique hotels...?" is answered with hotels anywhere), so
+    # whenever the questions use a place, the "about what you do" ones name it too
+    place_bound = use_loc
     non_branded_place_rule = (
         f'Every question MUST name the city or area: "{location}" (someone choosing this kind of business is choosing it in a place).'
         if place_bound else "They do NOT have to include a place."
@@ -568,6 +595,7 @@ Return ONLY valid JSON:
     # stayed one short and the customer got 19 and was told to write one themselves.
     pools: dict[str, list[str]] = {g: [] for g in targets}
     seen: set[str] = set()
+    same_ignore = _content_words(f"{brand_name} {location}", set())
 
     def _absorb(raw_groups: dict[str, list]) -> None:
         for group, raw_items in raw_groups.items():
@@ -575,6 +603,8 @@ Return ONLY valid JSON:
                 text = _clean_question(item)
                 key = text.lower().rstrip("?.!")
                 if len(text) < 12 or key in seen or not _valid(group, text):
+                    continue
+                if near_duplicate(text, [t for g in pools for t in pools[g]], same_ignore):
                     continue
                 seen.add(key)
                 pools[group].append(text)
@@ -662,11 +692,18 @@ Return ONLY valid JSON:
                 print(f"[Phase5] OpenAI question-gen fallback unavailable: {type(e).__name__}: {e}")
                 response = None
         else:
-            response = await _call_perplexity_with_retry(
-                prompt,
-                retry_once=True,
-                timeout_sec=PHASE5_QUESTION_GEN_TIMEOUT_SEC,
-            )
+            try:
+                response = await _call_perplexity_with_retry(
+                    prompt,
+                    retry_once=True,
+                    timeout_sec=PHASE5_QUESTION_GEN_TIMEOUT_SEC,
+                )
+            except Phase5RateLimitError:
+                # several setups at once can hit Perplexity's limit: wait and try again, then
+                # the later attempts fall back to OpenAI, instead of the setup stopping
+                print(f"[Phase5] question-gen rate limited on attempt {attempt}; waiting before the next try")
+                await asyncio.sleep(6 * attempt)
+                response = None
         if response is None:
             await asyncio.sleep(0.3)
             continue

@@ -14,10 +14,10 @@ CTX = {"name": "Acme", "category": "Technology & Software", "sub_type": "Invoici
 def _batch(tag: str, branded: int, non_branded: int, local: int, broad: int) -> dict:
     """A fake AI reply: `n` valid, distinct questions per group (tag keeps attempts distinct)."""
     return {
-        "branded_queries": [f"What do reviews say about Acme invoicing software {tag}{i}?" for i in range(branded)],
-        "non_branded_queries": [f"Which invoicing software suits freelancers option {tag}{i}?" for i in range(non_branded)],
-        "local_seo_queries": [f"Which payroll software is best for small teams use case {tag}{i}?" for i in range(local)],
-        "broad_seo_queries": [f"What are the best alternatives for invoicing tools variant {tag}{i}?" for i in range(broad)],
+        "branded_queries": [f"What do reviews say about Acme invoicing software {tag}{i} with {tag}{i}alpha {tag}{i}beta {tag}{i}gamma?" for i in range(branded)],
+        "non_branded_queries": [f"Which invoicing software suits freelancers option {tag}{i} with {tag}{i}alpha {tag}{i}beta {tag}{i}gamma?" for i in range(non_branded)],
+        "local_seo_queries": [f"Which payroll software is best for small teams use case {tag}{i} with {tag}{i}alpha {tag}{i}beta {tag}{i}gamma?" for i in range(local)],
+        "broad_seo_queries": [f"What are the best alternatives for invoicing tools variant {tag}{i} with {tag}{i}alpha {tag}{i}beta {tag}{i}gamma?" for i in range(broad)],
     }
 
 

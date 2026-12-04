@@ -222,6 +222,30 @@ def mentions(page_text: str, phrase: str) -> bool:
     return all(re.search(rf"\b{re.escape(w.rstrip('s'))}", text) for w in words) if words else True
 
 
+# words that describe a kind of offer rather than name it: "Yoga sessions" is said by "Yoga"
+_GENERIC_OFFER = {"session", "service", "dining", "support", "preparation", "sale", "care", "general", "routine", "local",
+                  "online", "special", "professional", "appointment", "treatment", "stay", "break", "meal", "option",
+                  "experience", "package", "solution", "help", "advice", "provider", "quality", "expert", "friendly"}
+
+
+def says_offer(page_text: str, phrase: str) -> bool:
+    """The home page already says this offer, in its own words: every word that names it appears
+    ("Yoga sessions" is said by "Wellness and Yoga"), or its own name does ("Restaurant dining at
+    Harry's" is said by "Harry's, our French brasserie")."""
+    plain = phrase.replace("-", "").replace("’", "").replace("'", "")
+    text = page_text.lower().replace("-", "").replace("’", "").replace("'", "")
+
+    def on_page(word: str) -> bool:
+        return bool(re.search(r"\b" + re.escape(word.lower().rstrip("s")), text))
+
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", plain) if len(w) > 2 and w.lower() not in _FILLER]
+    names = [w for w in words[1:] if w[0].isupper()]
+    if names and all(on_page(w) for w in names):
+        return True
+    key = [w for w in words if w.lower().rstrip("s") not in _GENERIC_OFFER] or words
+    return all(on_page(w) for w in key)
+
+
 def website_fixes(business: dict, scrape: dict, live: dict, gaps: list[dict]) -> list[dict]:
     """`live` is what was just re-read from the site: {"bot_access": {...} | None, "page_text": str | None}.
     A check that could not be made produces no job."""
@@ -260,7 +284,7 @@ def website_fixes(business: dict, scrape: dict, live: dict, gaps: list[dict]) ->
     if len(text) > 600 and mostly_english(text):  # too little text means we didn't really read the page
         services = [clean(s) for s in business.get("services") or [] if clean(s)]
         # "Tacos and small plates" is only unsaid if neither half is on the page
-        missing = [s for s in services if not any(mentions(text, part) for part in re.split(r"\s+(?:and|&)\s+|\s*,\s*", s) if part)]
+        missing = [s for s in services if not any(says_offer(text, part) for part in re.split(r"\s+(?:and|&)\s+|\s*,\s*", s) if part)]
         for service in missing[:2]:
             words = {w.rstrip("s") for w in re.findall(r"[a-z]+", service.lower()) if len(w) > 3}
             about = [g for g in gaps if words and all(w in g["text"].lower() for w in words)]
@@ -373,13 +397,19 @@ PUBLICATIONS = {
 }
 
 
+# National papers and magazines quote AIs' favourite sources, but a small business can't
+# realistically "get into" them (brief: a source it could realistically get into).
+OUT_OF_REACH = {"theguardian.com", "cntraveller.com", "telegraph.co.uk", "thetimes.co.uk", "independent.co.uk",
+                "bbc.co.uk", "ft.com", "nytimes.com", "forbes.com", "techradar.com"}
+
+
 def pick_sources(gaps: list[dict], skip_domains: set[str]) -> list[dict]:
     """Directories and publications the AIs used in answers that did not name the business,
     most used first. A source seen only once is noise."""
     seen: dict[str, list[tuple[dict, str]]] = {}
     for gap in gaps:
         for domain, ai in gap["sources"]:
-            if domain in skip_domains:
+            if domain in skip_domains or domain in OUT_OF_REACH:
                 continue
             if domain in DIRECTORIES or domain in PUBLICATIONS:
                 seen.setdefault(domain, []).append((gap, ai))
@@ -393,7 +423,8 @@ def pick_sources(gaps: list[dict], skip_domains: set[str]) -> list[dict]:
             "domain": domain, "kind": kind, "name": DIRECTORIES.get(domain) or PUBLICATIONS[domain],
             "answers": len(uses), "gaps": questions, "ais": [AI_LABELS[a] for a in AI_ORDER if any(a == x for _, x in uses)],
         })
-    ranked.sort(key=lambda s: (-sum(g["lost"] for g in s["gaps"]), -s["answers"], s["domain"]))
+    # a listing the owner controls comes before asking a guide to write about them
+    ranked.sort(key=lambda s: (s["kind"] != "directory", -sum(g["lost"] for g in s["gaps"]), -s["answers"], s["domain"]))
     return ranked
 
 

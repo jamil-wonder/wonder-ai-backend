@@ -43,8 +43,8 @@ for _category, _types in {
 
 _KEYWORDS: Dict[str, str] = {
     "Restaurant & Food": r"restaurants?|caf[eé]s?|bakery|bistro|pizzeria|pizza|catering|takeaway|dining|coffee|pub|brewery|chef|brunch|cuisine|bar and grill|menu",
-    "Hotel & Hospitality": r"hotels?|inn|resort|hostel|b&b|bed and breakfast|guest ?house|accommodation|boutique hotel|rooms? (?:and|&) suites",
-    "Retail & Shopping": r"shop|shopping|store|stores|grocery|groceries|supermarket|boutique|fashion|clothing|furniture|marketplace|e-?commerce|retail|online shop|add to (?:cart|bag|basket)|jewell?ery|gifts?",
+    "Hotel & Hospitality": r"hotels?|inns?|resorts?|rooms|seaside retreat|hostel|b&b|bed and breakfast|guest ?house|accommodation|boutique hotel|rooms? (?:and|&) suites",
+    "Retail & Shopping": r"shop|shops|shopping|store|stores|bookshops?|bookstores?|booksellers?|books|florists?|delicatessen|butchers?|grocers?|grocery|groceries|supermarket|boutique|fashion|clothing|furniture|marketplace|e-?commerce|retail|online shop|add to (?:cart|bag|basket)|jewell?ery|gifts?",
     "Healthcare & Medical": r"clinic|dental|dentist|doctors?|hospital|medical|physio(?:therapy)?|pharmacy|therapy|healthcare|health care|optician|veterinary|vets?",
     "Legal Services": r"law firm|solicitors?|attorneys?|lawyers?|legal services|barristers?|conveyancing",
     "Real Estate": r"real estate|estate agents?|property|properties|lettings?|realtors?|homes for sale|mortgage broker",
@@ -127,8 +127,14 @@ def infer_category(
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     best, best_score = ranked[0]
     second = ranked[1][1] if len(ranked) > 1 else 0
-    if best_score < 4 or best_score - second < 1.5:
+    if best_score < 4:
         return "", "none"
+    # a hotel with a restaurant scores on both: the rooms decide (a restaurant with rooms is still a hotel)
+    if best == "Restaurant & Food" and scores["Hotel & Hospitality"] >= 4 and best_score - scores["Hotel & Hospitality"] < 1.5:
+        best, best_score = "Hotel & Hospitality", scores["Hotel & Hospitality"]
+    # close calls still give the owner a first guess to confirm on screen 3, rather than "Other"
+    if best_score - second < 1.5:
+        return best, "low"
     if schema_hit and best_score >= 8:
         return best, "high"
     return best, "medium" if best_score >= 7 else "low"

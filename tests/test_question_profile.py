@@ -54,10 +54,10 @@ class Generation(unittest.IsolatedAsyncioTestCase):
         ctx = {"name": "Acme", "category": "Technology & Software", "sub_type": "Invoicing", "location": "",
                "services": ["Invoicing", "Payroll"], "target_audience": "freelancers"}
         cands = {
-            "branded_queries": [f"What do reviews say about Acme invoicing software {i}?" for i in range(8)],
-            "non_branded_queries": [f"Which invoicing software suits freelancers option {i}?" for i in range(8)],
-            "local_seo_queries": [f"Which payroll software is best for small teams use case {i}?" for i in range(8)],
-            "broad_seo_queries": [f"What are the best alternatives for invoicing tools variant {i}?" for i in range(8)],
+            "branded_queries": [f"What do reviews say about Acme invoicing software {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(8)],
+            "non_branded_queries": [f"Which invoicing software suits freelancers option {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(8)],
+            "local_seo_queries": [f"Which payroll software is best for small teams use case {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(8)],
+            "broad_seo_queries": [f"What are the best alternatives for invoicing tools variant {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(8)],
         }
         out, prompts = await self._generate(ctx, cands)
         self.assertEqual(len(out["questions"]), 20)
@@ -71,10 +71,10 @@ class Generation(unittest.IsolatedAsyncioTestCase):
     async def test_venue_wording_is_dropped_for_non_venues(self):
         ctx = {"name": "Acme", "category": "Technology & Software", "location": "", "services": ["Invoicing"]}
         cands = {
-            "branded_queries": [f"Can I book a demo of Acme invoicing {i}?" for i in range(4)] + [f"Is Acme invoicing worth it {i}?" for i in range(4)],
-            "non_branded_queries": [f"Which invoicing software is cheapest plan {i}?" for i in range(8)],
-            "local_seo_queries": [f"Which invoicing software has the best support tier {i}?" for i in range(8)],
-            "broad_seo_queries": [f"Which invoicing software integrates with banks option {i}?" for i in range(8)],
+            "branded_queries": [f"Can I book a demo of Acme invoicing {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(4)] + [f"Is Acme invoicing worth it {i} with v{i}one v{i}two v{i}three?" for i in range(4)],
+            "non_branded_queries": [f"Which invoicing software is cheapest plan {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(8)],
+            "local_seo_queries": [f"Which invoicing software has the best support tier {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(8)],
+            "broad_seo_queries": [f"Which invoicing software integrates with banks option {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(8)],
         }
         out, _ = await self._generate(ctx, cands)
         for text in out["questions"]:
@@ -85,12 +85,12 @@ class Generation(unittest.IsolatedAsyncioTestCase):
             await self._generate({"name": "Cornus", "category": "Restaurant & Food", "location": ""}, {})
         ctx = {"name": "Cornus", "category": "Restaurant & Food", "location": "Belgravia", "services": ["French dining"]}
         cands = {
-            "branded_queries": [f"Can I book a table at Cornus for dining {i}?" for i in range(8)],
-            "non_branded_queries": [f"Which French dining restaurant in Belgravia is best for an anniversary {o}?" for o in
+            "branded_queries": [f"Can I book a table at Cornus for dining {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(8)],
+            "non_branded_queries": [f"Which French dining restaurant in Belgravia is best for an anniversary {o} with w{o}alpha w{o}beta w{o}gamma?" for o in
                                     ("dinner", "lunch", "weekend", "celebration", "surprise", "evening", "party", "treat")],
-            "local_seo_queries": [f"Where is the best French dining restaurant in Belgravia for a {o}?" for o in
+            "local_seo_queries": [f"Where is the best French dining restaurant in Belgravia for a {o} with w{o}alpha w{o}beta w{o}gamma?" for o in
                                   ("date night", "birthday", "business lunch", "family meal", "quiet dinner", "group", "proposal", "Sunday lunch")],
-            "broad_seo_queries": [f"Which French dining restaurant near Mayfair would people recommend {i}?" for i in range(8)],
+            "broad_seo_queries": [f"Which French dining restaurant near Mayfair would people recommend {i} with w{i}alpha w{i}beta w{i}gamma?" for i in range(8)],
         }
         out, prompts = await self._generate(ctx, cands)
         self.assertEqual(len(out["questions"]), 20)
