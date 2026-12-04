@@ -4,7 +4,17 @@ from agents.phase5.providers import _call_openai_chat_json as _plan_ask
 from agents.plan.build import build_jobs as build_plan_jobs
 from agents.plan.build import build_next as build_next_job
 from agents.plan.quote import quote_email
-from agents.plan.engine import TYPE_LABELS as PLAN_TYPE_LABELS
+from agents.plan.build import rival_names as plan_rival_names
+from agents.plan import questions_view
+from agents import account_delete
+from agents.plan import website_view
+from agents.phase5.held import late_note as held_late_note
+from agents.plan import past as plan_past
+from agents.plan import standings as plan_standings
+from agents.plan.standings import named_ladder as plan_named_ladder
+from agents.plan.score_email import build as build_score_email
+from agents.plan.engine import host as plan_host
+from agents.plan.engine import TYPE_LABELS as PLAN_TYPE_LABELS, retitled as plan_retitled
 from agents.plan.monday import build_email as build_monday_email
 from agents.plan.home import summary as home_summary, with_owner_addresses as home_addresses
 
@@ -62,7 +72,8 @@ async def _plan_latest(business_id: str) -> dict | None:
 def _public_plan(doc: dict | None) -> dict | None:
     if not doc:
         return None
-    jobs = [{**j, "type_label": PLAN_TYPE_LABELS.get(j.get("type"), "")} for j in doc.get("jobs") or []]
+    jobs = [{**plan_retitled(j, [(j.get("draft") or {}).get("body") or ""]), "type_label": PLAN_TYPE_LABELS.get(j.get("type"), "")}
+            for j in doc.get("jobs") or []]
     return {
         "week_id": doc.get("week_id"),
         "created_at": doc.get("created_at"),
@@ -104,7 +115,10 @@ async def api_home(business_id: str, current_user: dict = Depends(get_current_us
     finished = await _plan_finished_since(business_id, previous.get("created_at")) if previous else []
     out = home_summary(history, check, previous, finished, datetime.utcnow())
     if out is not None:
-        out["market"] = _run_market_place(check.get("market_ladder"))
+        out["market"] = _run_market_place(plan_named_ladder(check))
+        latest_health = website_view.view(business.get("latest_scrape_result"), [], [])["health"]
+        if latest_health is not None:
+            out["health"] = latest_health
         out["ranking"] = home_addresses(out["ranking"], business.get("systemCompetitors"))
     return {"summary": out}
 
@@ -196,6 +210,7 @@ async def send_monday_email(*, business: dict, user_doc: dict, scan_run_id: str,
         previous_score=float(previous_score) if isinstance(previous_score, (int, float)) else None,
         current=check, previous=previous_check, jobs=(plan or {}).get("jobs") or [], finished=finished,
         plan_url=f"{frontend_url}/plan?business={business_id}", settings_url=f"{frontend_url}/settings?tab=account",
+        late_note=held_late_note((run or {}).get("held_for"), (run or {}).get("created_at"), (run or {}).get("completed_at")),
     )
     return await send_email(to_email, subject, html_body, text_body)
 
@@ -303,4 +318,164 @@ async def api_plan_quote(business_id: str, request: PlanQuoteRequest, current_us
         raise HTTPException(status_code=502, detail="We couldn't send your enquiry just now. Please try again, or use Help to send us a message.")
     await quote_enquiries_col.update_one({"_id": saved.inserted_id}, {"$set": {"emailed": True}})
     return {"success": True}
+
+
+async def _shown_check(business: dict) -> dict | None:
+    """The check Home is showing: the one behind the latest score, else the latest completed one."""
+    history = [h for h in business.get("wonder_scores") or [] if isinstance(h, dict)]
+    job_id = history[-1].get("tracker_job_id") if history else None
+    check = await phase5_jobs_col.find_one({"job_id": job_id}) if job_id else None
+    return check or await _plan_latest_check(str(business["_id"]))
+
+
+@app.get("/api/user/businesses/{business_id}/questions")
+async def api_questions(business_id: str, current_user: dict = Depends(get_current_user)):
+    business = await _plan_business(business_id, current_user)
+    check = await _shown_check(business)
+    if check is None:
+        return {"checked_at": None, "questions": [], "named": 0, "total": 0, "planned": False}
+    out = questions_view.question_list(check, business.get("trackedQuestions") or [])
+    jobs = (await _plan_latest(business_id) or {}).get("jobs") or []
+    missed = {q["id"] for q in out["questions"] if not q["named_by"]}
+    # "Your plan goes after these" is only said when a job really targets a missed question
+    out["planned"] = any(str(t.get("id")) in missed for j in jobs for t in j.get("targets") or [])
+    for item in out["questions"]:
+        changed = questions_view.saved_text(business.get("trackedQuestions") or [], item["id"])
+        item["next_text"] = changed if changed and changed != item["text"] else ""
+    out["checked_at"] = check.get("updated_at") or check.get("created_at")
+    return out
+
+
+@app.get("/api/user/businesses/{business_id}/questions/{question_id}")
+async def api_question_detail(business_id: str, question_id: str, current_user: dict = Depends(get_current_user)):
+    business = await _plan_business(business_id, current_user)
+    check = await _shown_check(business)
+    names, _ = plan_rival_names(business, check) if check else ([], set())
+    mine = str(business.get("businessName") or "").strip().lower()
+    jobs = (await _plan_latest(business_id) or {}).get("jobs") or []
+    out = questions_view.question_detail(
+        check, business.get("trackedQuestions") or [], question_id, plan_host(business.get("url") or ""),
+        [n for n in names if n.lower() != mine], [plan_retitled(j, []) for j in jobs],
+    ) if check else None
+    if out is None:
+        raise HTTPException(status_code=404, detail="That question isn't in your latest check.")
+    changed = questions_view.saved_text(business.get("trackedQuestions") or [], question_id)
+    out["next_text"] = changed if changed and changed != out["text"] else ""
+    out["saved_text"] = changed
+    out["checked_at"] = check.get("updated_at") or check.get("created_at")
+    return out
+
+
+
+@app.get("/api/user/businesses/{business_id}/plan/weeks")
+async def api_plan_weeks(business_id: str, current_user: dict = Depends(get_current_user)):
+    """Past weeks: one plan per check (a rebuilt plan replaces the earlier one for the same check)."""
+    business = await _plan_business(business_id, current_user)
+    by_check: dict[str, dict] = {}
+    async for doc in weekly_plans_col.find({"business_id": business_id}).sort("created_at", 1):
+        by_check[doc.get("check_job_id")] = doc
+    plans = sorted(by_check.values(), key=lambda d: str(d.get("created_at")))
+    ids = [p.get("check_job_id") for p in plans if p.get("check_job_id")]
+    checks = {c["job_id"]: c async for c in phase5_jobs_col.find({"job_id": {"$in": ids}}, {"job_id": 1, "created_at": 1, "questions": 1, "results": 1})}
+    scores = {h.get("tracker_job_id"): h.get("score") for h in business.get("wonder_scores") or []
+              if isinstance(h, dict) and h.get("tracker_job_id") and isinstance(h.get("score"), (int, float))}
+    return {"weeks": plan_past.weeks(plans, checks, scores)}
+
+
+async def send_first_score_email(*, user_doc: dict, business_id: str, business_name: str, score, check_job_id) -> bool:
+    """'Your score is ready' (DEM1), after a business's first complete check. Waits for the plan so it
+    can name the first job; without a plan it leaves that line out rather than guess."""
+    to_email = (user_doc or {}).get("email") or ""
+    check = await phase5_jobs_col.find_one({"job_id": check_job_id}) if check_job_id and phase5_jobs_col is not None else None
+    if not to_email or check is None or not isinstance(score, (int, float)):
+        return False
+    from agents.plan.monday import _named_by
+    asked = [r for r in (check.get("results") or {}).values() if _named_by(r)[0]]
+    named = sum(1 for r in asked if _named_by(r)[1])
+    first_job = ""
+    try:
+        business = await businesses_col.find_one({"_id": ObjectId(business_id)})
+        user = {"id": str(user_doc.get("_id")), "email": to_email}
+        plan = await asyncio.wait_for(_ensure_weekly_plan(business, user), timeout=240) if business else None
+        if plan and plan.get("check_job_id") == check_job_id and plan.get("jobs"):
+            first_job = plan_retitled(plan["jobs"][0], []).get("instruction") or ""
+    except Exception as e:
+        print(f"[Email] score-ready: no plan yet for {business_id}: {type(e).__name__}")
+    frontend_url = (os.getenv("FRONTEND_APP_URL") or "http://localhost:3000").rstrip("/")
+    subject, html_body, text_body = build_score_email(
+        name=user_doc.get("name", ""), business_name=business_name, score=float(score), named=named, total=len(asked),
+        first_job=first_job, plan_url=f"{frontend_url}/setup?ready={business_id}",
+        settings_url=f"{frontend_url}/settings?tab=account",
+    )
+    return await send_email(to_email, subject, html_body, text_body, reply_to=CONTACT_NOTIFY_EMAIL)
+
+
+@app.get("/api/user/businesses/{business_id}/competitors")
+async def api_competitors(business_id: str, current_user: dict = Depends(get_current_user)):
+    """The Competitors page: who is named in how many questions, and where they are and you aren't."""
+    business = await _plan_business(business_id, current_user)
+    check = await _shown_check(business)
+    ladder = plan_named_ladder(check)
+    if not ladder["measured"]:
+        return {"rows": [], "missed": [], "total": 0, "checked_at": (check or {}).get("created_at")}
+    rows = home_addresses([{"domain": r.get("domain") or "", "name": r.get("name"), "is_user": bool(r.get("is_user")),
+                            "named": r["named"]} for r in ladder["rows"]], business.get("systemCompetitors"))
+    own = plan_host(business.get("url") or "")
+    for row in rows:
+        if row["is_user"]:
+            row["name"] = business.get("businessName") or row["name"]
+    jobs = (await _plan_latest(business_id) or {}).get("jobs") or []
+    missed = plan_standings.missed_to_rivals(check, ladder["rows"], jobs)
+    for item in missed:
+        item["sources"] = [s["label"] for s in questions_view.sources_of({"sources": item.pop("raw_sources")}, own)][:3]
+    return {"rows": rows, "missed": missed, "total": ladder["rows"][0]["total"], "checked_at": check.get("created_at")}
+
+
+class AccountDeleteRequest(BaseModel):
+    confirm_email: str
+
+
+@app.delete("/api/user/account")
+async def api_delete_account(request: AccountDeleteRequest, current_user: dict = Depends(get_current_user)):
+    """Settings > Delete my account. The owner types their sign-in email to confirm."""
+    if users_col is None or businesses_col is None:
+        raise HTTPException(status_code=503, detail="account storage unavailable")
+    if current_user.get("role") == "admin":
+        raise HTTPException(status_code=403, detail="Admin accounts can't be deleted here.")
+    email = str(current_user.get("email") or "").strip().lower()
+    if not email or request.confirm_email.strip().lower() != email:
+        raise HTTPException(status_code=400, detail="That isn't your sign-in email.")
+    collections = {name: globals().get(name) for name in [*account_delete.OWNED, "users_col", "businesses_col"]}
+    await account_delete.delete_account(collections, str(current_user["id"]), ObjectId(str(current_user["id"])))
+    return {"deleted": True}
+
+
+@app.get("/api/user/businesses/{business_id}/website")
+async def api_website(business_id: str, current_user: dict = Depends(get_current_user)):
+    """The Website page: health with the lines it is made of, and each AI's own description."""
+    business = await _plan_business(business_id, current_user)
+    plan = await _plan_latest(business_id) or {}
+    out = website_view.view(business.get("latest_scrape_result"), plan.get("jobs") or [], plan.get("coming") or [])
+    insights = (business.get("latest_analysis") or {}).get("insights") or []
+    out["descriptions"] = [i.get("raw") for i in insights if isinstance(i, dict) and isinstance(i.get("raw"), dict)]
+    out["checked_at"] = business.get("latest_phase1_at")
+    return out
+
+
+class QuestionChangeRequest(BaseModel):
+    text: str
+
+
+@app.put("/api/user/businesses/{business_id}/questions/{question_id}")
+async def api_change_question(business_id: str, question_id: str, request: QuestionChangeRequest, current_user: dict = Depends(get_current_user)):
+    """"Change this question": rewords one saved question. The next check asks the new wording."""
+    business = await _plan_business(business_id, current_user)
+    tracked, problem = questions_view.change_question(business.get("trackedQuestions") or [], question_id, request.text)
+    if problem:
+        raise HTTPException(status_code=422, detail=problem)
+    await businesses_col.update_one(
+        {"_id": business["_id"], "user_id": current_user["id"]},
+        {"$set": {"trackedQuestions": tracked, "updated_at": datetime.utcnow().isoformat() + "Z"}},
+    )
+    return {"saved_text": questions_view.saved_text(tracked, question_id)}
 

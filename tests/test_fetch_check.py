@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from scraping.fetch_check import assess_fetch, visible_text_length
+from scraping.fetch_check import assess_fetch, looks_like_block_page, visible_text_length
 from tests.test_scan_run import FakeCol, main, ObjectId
 
 PAGE = "<html><body><h1>Cornus</h1><p>" + "We serve good food in the heart of the city. " * 5 + "</p></body></html>"
@@ -33,6 +33,25 @@ class AssessFetch(unittest.TestCase):
 
     def test_visible_text_ignores_scripts_and_styles(self):
         self.assertEqual(visible_text_length("<style>a{}</style><p>hello  world</p><script>x()</script>"), 11)
+
+
+class BlockPages(unittest.TestCase):
+    REAL = ("<html><head><title>The Gallivant | Boutique Hotel near Rye</title></head><body>"
+            + "<p>" + "Rooms, a restaurant and the beach at Camber Sands. " * 60 + "</p>"
+            + '<script data-cfasync="false" src="/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"></script>'
+            + "<p>Access denied to the staff car park.</p></body></html>")
+
+    def test_a_real_page_on_cloudflare_is_not_a_block_page(self):
+        self.assertFalse(looks_like_block_page(self.REAL))
+
+    def test_challenge_and_block_pages_are(self):
+        for html in (
+            "<html><head><title>Just a moment...</title></head><body>" + "x " * 2000 + "</body></html>",
+            "<html><head><title>Attention Required! | Cloudflare</title></head></html>",
+            '<html><body><form id="challenge-form"></form><p>Checking your browser before accessing.</p></body></html>',
+            "<html><body><h1>Access denied</h1><p>You have been blocked.</p></body></html>",
+        ):
+            self.assertTrue(looks_like_block_page(html), html[:60])
 
 
 class FailedCrawlRun(unittest.IsolatedAsyncioTestCase):

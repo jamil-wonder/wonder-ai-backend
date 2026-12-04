@@ -126,18 +126,18 @@ class RunHealthTests(unittest.TestCase):
         self.assertEqual(health["failed_fraction"], 0.5)
         self.assertEqual(health["failed_by_provider"], {"chatgpt": 20, "gemini": 20})
 
-    def test_exactly_a_quarter_failed_is_still_complete(self):
-        # one of four models down = 25%, the limit is "more than 25%"
-        self.assertFalse(compute_run_health(build_run({"gemini": "failed"}))["incomplete"])
+    def test_one_missing_ai_holds_the_score(self):
+        health = compute_run_health(build_run({"gemini": "failed"}))
+        self.assertTrue(health["incomplete"])
+        self.assertEqual((health["incomplete_reason"], health["models_unusable"]), ("failed_answers", ["gemini"]))
 
-    def test_one_model_down_plus_a_few_failures_elsewhere_is_still_scored(self):
+    def test_a_few_failed_answers_do_not_hold_the_score(self):
         # A4: each model is judged on its own - Claude answered 19 of 20, so it still counts
-        run = build_run({"gemini": "failed"})
+        run = build_run({})
         run["1"]["providers"]["claude"] = failed_answer()
         health = compute_run_health(run)
         self.assertFalse(health["incomplete"])
-        self.assertEqual(health["models_unusable"], ["gemini"])
-        self.assertEqual(sorted(health["models_usable"]), ["chatgpt", "claude", "perplexity"])
+        self.assertEqual(len(health["models_usable"]), 4)
 
     def test_two_models_unusable_is_incomplete(self):
         run = build_run({"gemini": "failed"})

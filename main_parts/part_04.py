@@ -29,6 +29,7 @@ async def api_signup(user: UserCreate):
             "name": user.name,
             "email": normalized_email,
             "hashed_password": hashed_password,
+            "password_changed_at": datetime.utcnow().isoformat(),
             "role": assigned_role,
             "status": "active",
             "email_verified": False,
@@ -299,6 +300,7 @@ async def api_user_profile(current_user: dict = Depends(get_current_user)):
         status=user.get("status", "active"),
         email_verified=user.get("email_verified", False),
         notify_scan_complete=user.get("notify_scan_complete", True),
+        password_changed_at=str(user.get("password_changed_at") or "") or None,
         access_token=fresh_token,
     )
 
@@ -408,6 +410,7 @@ async def api_user_change_password(request: UserPasswordChangeRequest, current_u
         {
             "$set": {
                 "hashed_password": get_password_hash(request.new_password),
+                "password_changed_at": datetime.utcnow().isoformat(),
                 "updated_at": datetime.utcnow().isoformat(),
             }
         },
@@ -1383,11 +1386,12 @@ async def api_scan_run_status(run_id: str, current_user: dict = Depends(get_curr
             progress = {"processed": job.get("processed") or 0, "total": job.get("total") or 0, "status": job.get("status"), "error": job.get("error")}
             models_progress = _run_models_progress(job.get("results"))
             answers = _run_question_answers(job.get("results"))
-            market = _run_market_place(job.get("market_ladder"))
+            market = _run_market_place(plan_named_ladder(job))
             competitors_found = len(job.get("deep_competitors") or [])
     return {
         "run_id": run_id,
         "status": run.get("status"),
+        "held": await _held_info_for(legs),
         "created_at": run.get("created_at"),
         "completed_at": run.get("completed_at"),
         "legs": {n: {k: v for k, v in (legs.get(n) or {}).items() if k in ("status", "error", "http_status", "score", "pages")} for n in _LEG_LABELS if n in legs},

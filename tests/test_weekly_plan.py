@@ -140,6 +140,15 @@ class Assembling(unittest.TestCase):
         self.assertEqual([j["id"] for j in kept], ["website:still", "content:c"])
 
 
+class Titles(unittest.TestCase):
+    def test_names_get_their_capitals_and_the_wording_always_reads(self):
+        sources = ["Which platforms help Bangladeshi shops?", "Is there an ecommerce platform for a Bangladeshi seller?"]
+        self.assertEqual(engine.proper_case("bangladeshi ecommerce platform", sources), "Bangladeshi ecommerce platform")
+        old = {"type": "content", "instruction": "Add a page about bangladeshi ecommerce platform", "targets": [{"text": sources[0]}]}
+        self.assertEqual(engine.retitled(old, [])["instruction"], "Add a “Bangladeshi ecommerce platform” page to your website")
+        self.assertEqual(engine.retitled({"type": "bonus", "instruction": "Check your listing"}, [])["instruction"], "Check your listing")
+
+
 class Subjects(unittest.TestCase):
     def test_the_same_page_twice_is_spotted(self):
         self.assertTrue(engine.same_subject("Add a page about ecommerce store themes and payments", "Add a page about ecommerce themes and payments"))
@@ -157,7 +166,7 @@ class Building(unittest.IsolatedAsyncioTestCase):
         out = await build.build_jobs(BUSINESS, JOB, [], set(), set(), ask, site=site)
         self.assertEqual([j["type"] for j in out["jobs"]], ["website", "content", "bonus"])
         content = out["jobs"][1]
-        self.assertEqual(content["instruction"], "Add a page about bottomless brunch")
+        self.assertEqual(content["instruction"], "Add a “Bottomless brunch” page to your website")
         self.assertEqual([t["id"] for t in content["targets"]], ["q6"])
         self.assertIn("Flat Iron was named instead", content["why"])
         self.assertEqual(out["jobs"][2]["instruction"], "Ask Time Out to include Ember")

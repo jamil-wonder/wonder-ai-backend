@@ -6,6 +6,7 @@ models mocked - nothing touches Mongo or any provider. Needs the backend's
 normal environment (.env) to import `main`; skipped if that isn't available."""
 import os
 import unittest
+from datetime import datetime
 from unittest import mock
 
 os.environ["PHASE5_ALWAYS_RUN_DEEP"] = "false"  # never trigger real competitor / summary AI calls
@@ -270,10 +271,49 @@ class TrackerJobDrivesTheRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((run["status"], job["status"]), ("complete", "completed"))
         self.assertIsInstance(biz["latest_wonder_score"], float)
 
-    async def test_one_model_down_still_completes(self):
+    async def test_one_model_down_holds_the_score(self):
+        # brief: a score from three AIs isn't comparable with one from four, so it waits
         run, biz, job = await self._run({"gemini"})
-        self.assertEqual(run["status"], "complete")
-        self.assertIn("latest_wonder_score", biz)
+        self.assertEqual(job["status"], "incomplete")
+        self.assertNotEqual(run["status"], "complete")
+        self.assertNotIn("latest_wonder_score", biz)
+
+    async def test_a_held_weekly_check_is_retried_scored_and_then_emailed(self):
+        run, biz, job = await self._run({"claude"})
+        run["trigger"] = "weekly"
+        job.update({"created_at": datetime.utcnow().isoformat(), "updated_at": "2000-01-01T00:00:00"})
+        jobs, runs, businesses = FakeCol([job]), FakeCol([run]), FakeCol([biz])
+        users = FakeCol([{"_id": ObjectId("a" * 24), "email": "a@b.co"}])
+        run["user_id"] = "a" * 24
+
+        class Found:
+            async def to_list(self, length=None):
+                return [job]
+
+        jobs.find = lambda *a, **k: Found()
+        send = mock.AsyncMock(return_value=True)
+        with mock.patch.object(main, "businesses_col", businesses), mock.patch.object(main, "phase5_jobs_col", jobs),                 mock.patch.object(main, "scan_runs_col", runs), mock.patch.object(main, "users_col", users),                 mock.patch.object(main, "_run_with_backoff", mock.AsyncMock(return_value=self._prov("ok", True))),                 mock.patch.object(main, "_upsert_user_business", mock.AsyncMock(return_value=None)),                 mock.patch.object(main, "_emit_run_notifications", mock.AsyncMock()),                 mock.patch.object(main, "send_monday_email", send):
+            self.assertEqual((await main._held_info_for(run["legs"]))["ais"], ["claude"])
+            # a newer check for the same business would end the hold
+            jobs.find_one = self._no_newer(jobs)
+            self.assertEqual(await main._queue_due_retries(datetime.utcnow()), 1)
+            self.assertEqual((job["status"], job["retry_failed_only"], run["held_for"]), ("queued", True, ["claude"]))
+            await main._retry_failed_phase5_items(job)
+        self.assertEqual((job["status"], run["status"]), ("completed", "complete"))
+        self.assertIsInstance(run["wonder_score"], float)
+        send.assert_awaited_once()
+        self.assertTrue(run["monday_email_sent"])
+
+    @staticmethod
+    def _no_newer(col):
+        real = col.find_one
+
+        async def find_one(q, *args, **kwargs):
+            if isinstance(q.get("created_at"), dict) and "$gt" in q["created_at"]:
+                return None
+            return await real(q, *args, **kwargs)
+
+        return find_one
 
     async def test_the_real_incident_chatgpt_and_gemini_down_gives_no_score(self):
         run, biz, job = await self._run({"chatgpt", "gemini"})

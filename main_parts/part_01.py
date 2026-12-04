@@ -419,7 +419,7 @@ async def _log_ai_usage_event(event: dict):
         if not model_name and model_provider == "perplexity":
             model_name = (os.getenv("PERPLEXITY_MODEL_PHASE5") or "sonar-pro").strip()
         if not model_name and model_provider in {"anthropic", "claude"}:
-            model_name = (os.getenv("ANTHROPIC_MODEL_PHASE5") or "claude-sonnet-4-5").strip()
+            model_name = (os.getenv("ANTHROPIC_MODEL_PHASE5") or "claude-sonnet-4-6").strip()
         # Phase5 jobs can run in "multi" mode (job_doc.get("model") == "multi"
         # in part_09.py) — every provider ran, not one specific model. That's
         # not missing data, it's a real third category alongside a single

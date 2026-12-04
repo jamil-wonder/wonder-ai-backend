@@ -1,3 +1,4 @@
+from agents.phase5.held import info as held_status
 # OFF by default (0): every tracker run asks all four models afresh - that is
 # what the Search Tracker is for. Set PHASE5_SNAPSHOT_DAYS=7 only if the owner
 # explicitly wants a re-run inside that many days to re-use the stored answers
@@ -830,7 +831,11 @@ async def _emit_run_notifications(run: dict, business_name: str, score, previous
         try:
             user_doc = await users_col.find_one({"_id": ObjectId(str(user_id))}) if users_col is not None else None
             if user_doc and user_doc.get("notify_scan_complete", True):
-                await send_run_complete_email(user_doc.get("email", ""), user_doc.get("name", ""), business_name, score)
+                # the first complete check gets "Your score is ready"; later ones get the Monday email
+                if previous_score is None:
+                    asyncio.create_task(send_first_score_email(
+                        user_doc=user_doc, business_id=str(business_id), business_name=business_name,
+                        score=score, check_job_id=tracker_job_id))
         except Exception as e:
             print(f"[Email] run-complete email failed run={run_id}: {e}")
     await _notify(user_id, business_id, notif.score_moved(business_name, previous_score, score), f"score_moved:{run_id}")
@@ -985,6 +990,16 @@ async def _scan_run_active_for(business_ids: list) -> dict:
     return out
 
 
+async def _held_info_for(legs: dict) -> dict | None:
+    """The late AIs, when this run's score is being held and will be retried."""
+    job_id = ((legs or {}).get("tracker") or {}).get("job_id")
+    if not job_id or phase5_jobs_col is None:
+        return None
+    job = await phase5_jobs_col.find_one(
+        {"job_id": job_id}, projection={"status": 1, "scan_run_id": 1, "created_at": 1, "updated_at": 1, "run_health": 1, "auto_retries": 1})
+    return held_status(job, datetime.utcnow())
+
+
 async def _scan_run_last_problem_for(business_ids: list) -> dict:
     """J5: business_id -> its latest finished run IF that run failed or was incomplete, so the dashboard
     can say "your scan didn't finish" instead of just offering a first scan again. A newer complete run clears it."""
@@ -1007,6 +1022,9 @@ async def _scan_run_last_problem_for(business_ids: list) -> dict:
         crawl = legs.get("crawl") or {}
         reason = crawl.get("error") if crawl.get("status") == "failed" else "Some of the AI models couldn't be reached, so no score was recorded."
         out[bid] = {"run_id": run["run_id"], "status": run.get("status"), "reason": reason, "at": run.get("completed_at") or run.get("created_at")}
+        held = await _held_info_for(legs)
+        if held:
+            out[bid].update({"held": True, "reason": held["message"]})
     return out
 
 

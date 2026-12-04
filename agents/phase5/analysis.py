@@ -333,8 +333,9 @@ async def _analyze_single_question_openai(
             retry_once=True,
             timeout_sec=OPENAI_PHASE5_TIMEOUT_SEC,
         )
-    if not isinstance(data, dict):
-        data = {}
+    if not isinstance(data, dict) or not data:
+        # no reply is missing data (A4), never "answered and didn't name you"
+        return _empty_provider_result("No usable response from model")
 
     target = data.get("target", {}) if isinstance(data, dict) else {}
     target_mentioned = bool(target.get("mentioned", False)) if isinstance(target, dict) else False
@@ -572,8 +573,9 @@ async def _analyze_single_question_perplexity(
         retry_once=True,
         timeout_sec=PERPLEXITY_PHASE5_TIMEOUT_SEC,
     )
-    if not isinstance(data, dict):
-        data = {}
+    if not isinstance(data, dict) or not data:
+        # no reply is missing data (A4), never "answered and didn't name you"
+        return _empty_provider_result("No usable response from model")
 
     target = data.get("target", {}) if isinstance(data, dict) else {}
     target_mentioned = bool(target.get("mentioned", False)) if isinstance(target, dict) else False
@@ -952,7 +954,9 @@ async def analyze_single_question(
                 max_output_tokens=4000,
             ),
         )
-        data = _safe_json_parse((response.text or "") if response is not None else "")
+        if response is None:
+            return _empty_provider_result("No usable response from model")
+        data = _safe_json_parse(response.text or "")
 
         if not isinstance(data, dict):
             data = {}

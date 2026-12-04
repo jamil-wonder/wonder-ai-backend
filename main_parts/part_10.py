@@ -691,6 +691,15 @@ async def _phase5_startup_recovery():
     # unless explicitly enabled via env.
     if phase5_jobs_col is None:
         return
+    # a held check that was being retried goes back to waiting, so a restart doesn't drop it
+    try:
+        await phase5_jobs_col.update_many(
+            {"status": {"$in": ["queued", "running", "finalizing"]}, "auto_retries": {"$gt": 0}},
+            {"$set": {"status": "incomplete", "worker_id": None, "current_question_id": None,
+                      "updated_at": datetime.utcnow().isoformat()}},
+        )
+    except Exception:
+        traceback.print_exc()
     if not PHASE5_RESUME_QUEUED_ON_STARTUP:
         try:
             startup_failed = await phase5_jobs_col.update_many(
@@ -810,13 +819,14 @@ async def run_worker():
     print(
         f"[Phase5] providers openai_model={(os.getenv('OPENAI_MODEL_PHASE5') or 'unset').strip() or 'unset'} "
         f"perplexity_model={(os.getenv('PERPLEXITY_MODEL_PHASE5') or 'sonar-pro').strip() or 'sonar-pro'} "
-        f"anthropic_model={(os.getenv('ANTHROPIC_MODEL_PHASE5') or 'claude-sonnet-4-5').strip() or 'claude-sonnet-4-5'}"
+        f"anthropic_model={(os.getenv('ANTHROPIC_MODEL_PHASE5') or 'claude-sonnet-4-6').strip() or 'claude-sonnet-4-6'}"
     )
 
     tasks = [
         asyncio.create_task(sunday_analyzer_scheduler()),
         asyncio.create_task(wednesday_reminder_scheduler()),
         asyncio.create_task(_manual_run_worker_loop()),
+        asyncio.create_task(_held_retry_loop()),
     ]
     if phase5_jobs_col is not None:
         tasks.extend(

@@ -96,7 +96,7 @@ def _openai_api_key() -> str:
 
 
 def _anthropic_model_name() -> str:
-    return (os.getenv("ANTHROPIC_MODEL_PHASE5") or "claude-sonnet-4-5").strip()
+    return (os.getenv("ANTHROPIC_MODEL_PHASE5") or "claude-sonnet-4-6").strip()
 
 
 def _anthropic_api_key() -> str:

@@ -77,7 +77,7 @@ def get_anthropic_api_key() -> str:
 
 
 def get_anthropic_model_name() -> str:
-    return (os.getenv("ANTHROPIC_MODEL_PHASE5") or "claude-sonnet-4-5").strip()
+    return (os.getenv("ANTHROPIC_MODEL_PHASE5") or "claude-sonnet-4-6").strip()
 
 
 def _extract_grounding_signals(response, target_domain: str) -> tuple[list[str], list[str], bool, int | None]:

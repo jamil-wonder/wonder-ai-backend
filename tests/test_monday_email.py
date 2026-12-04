@@ -8,11 +8,11 @@ from agents.plan import monday
 AIS = ["perplexity", "chatgpt", "claude", "gemini"]
 
 
-def check(rows, ladder=None):
-    """rows: {id: (question, set of AIs that named the business)}"""
+def check(rows, ladder=None, rivals=()):
+    """rows: {id: (question, set of AIs that named the business)}; rivals: ids whose answers name rival.com"""
     return {
         "questions": [{"id": k, "text": v[0]} for k, v in rows.items()],
-        "results": {k: {"providers": {a: {"fetch_status": "ok", "mentioned": a in v[1]} for a in AIS}} for k, v in rows.items()},
+        "results": {k: {"providers": {a: {"fetch_status": "ok", "mentioned": a in v[1], "llm_response": "Try rival.com." if k in rivals else ""} for a in AIS}} for k, v in rows.items()},
         "market_ladder": ladder or {},
     }
 
@@ -25,12 +25,12 @@ BEFORE = check({
     "q1": ("stay in rye", set()),
     "q2": ("sunday lunch", {"gemini", "claude"}),
     "q3": ("group dinner", {"chatgpt"}),
-}, ladder("rival.com", "me.com", "other.com"))
+}, ladder("rival.com", "me.com", "other.com"), rivals=("q1", "q2", "q3"))
 AFTER = check({
     "q1": ("stay in rye", {"chatgpt", "claude"}),
     "q2": ("sunday lunch", {"claude"}),
     "q3": ("group dinner", set()),
-}, ladder("me.com", "rival.com", "other.com"))
+}, ladder("me.com", "rival.com", "other.com"), rivals=("q1",))
 
 
 def job(title, targets=(), done="2026-12-01T10:00:00Z", kind="content", draft=None):
@@ -63,6 +63,16 @@ class Movement(unittest.TestCase):
     def test_score_line_counts_named_questions(self):
         self.assertEqual(monday.score_line(66, 62, AFTER, BEFORE),
                          "Your Wonderscore is 66, up 4 from last week. AI now names you in 2 of your 3 questions.".replace(" now names", " names"))
+
+
+class Look(unittest.TestCase):
+    def test_headline_and_the_lines_beside_the_score(self):
+        self.assertEqual(monday.headline(66, 62, True), "Up 4 this week. Here's your new plan")
+        self.assertEqual(monday.headline(66, 66, False), "Same score as last week")
+        self.assertEqual(monday.headline(66, None, True), "Your Wonderscore is 66. Here's your new plan")
+        self.assertEqual(monday.card_lines(66, 62, AFTER, BEFORE),
+                         ("AI names you in 2 of your 3 questions", "Your score went from 62 to 66."))
+        self.assertEqual(monday.card_lines(66, None, AFTER, None)[1], "Your Wonderscore, out of 100.")
 
 
 class Work(unittest.TestCase):

@@ -1,6 +1,6 @@
 import json
 
-from scraping.fetch_check import assess_fetch
+from scraping.fetch_check import assess_fetch, looks_like_block_page
 import re
 import asyncio
 import sys
@@ -223,10 +223,7 @@ async def _fetch_with_playwright(target_url: str) -> Dict[str, Any]:
         except Exception:
             result["content"] = ""
 
-        content_lower = result["content"].lower()
-        cf_triggers = ['just a moment', 'cloudflare', '403 forbidden', '<title>403</title>', 'access denied', 'please enable cookies', 'cf-browser-verification', 'security check']
-
-        if any(trigger in content_lower for trigger in cf_triggers):
+        if looks_like_block_page(result["content"]):
             result["warnings"].append("Cloudflare / 403 block detected. Dropping Playwright context.")
             result["blocked"] = True
             result["used_playwright"] = False
@@ -419,7 +416,7 @@ async def scrape_website(url: str, enable_ai: bool = True, enable_deep_crawl: bo
     if not used_playwright:
         try:
             content, final_url, http_status = await fetch_with_httpx_status(target_url)
-            blocked_by_waf = blocked_by_waf or any("Cloudflare / 403 block detected" in str(w) for w in debug_notes)
+            blocked_by_waf = looks_like_block_page(content)
             debug_notes.append("Note: JS-rendering was disabled or blocked. Dynamic content missing.")
         except Exception as e:
             raise Exception(f"Failed to fetch {target_url}: {str(e)}")
@@ -427,7 +424,7 @@ async def scrape_website(url: str, enable_ai: bool = True, enable_deep_crawl: bo
     # L1: did we really get the website? Recorded with the result and logged.
     fetch_info = assess_fetch(http_status, content, blocked=blocked_by_waf)
     print(f"[Scrape] {target_url} -> HTTP {http_status}, fetch {'ok' if fetch_info['ok'] else 'FAILED: ' + str(fetch_info['reason'])}")
-    is_protected_site = any("Cloudflare / 403 block detected" in str(w) for w in debug_notes)
+    is_protected_site = blocked_by_waf
     force_full_ai = os.getenv("PHASE1_FORCE_FULL_AI", "1").strip() == "1"
     if timed_out:
         debug_notes.append("Primary page fetch timed out; running reduced analysis mode.")
@@ -459,9 +456,7 @@ async def scrape_website(url: str, enable_ai: bool = True, enable_deep_crawl: bo
                 txt, _ = await fetch_with_httpx(u)
                 
                 # Check if we hit a WAF
-                low_txt = txt.lower()
-                triggers = ['403 - forbidden', 'access denied', 'cloudflare', 'just a moment', 'security check', 'enable cookies']
-                if any(t in low_txt for t in triggers):
+                if looks_like_block_page(txt):
                     if can_use_playwright_on_current_loop():
                         async with async_playwright() as pw:
                             b = await pw.chromium.launch(headless=True, args=['--disable-gpu', '--no-sandbox'])

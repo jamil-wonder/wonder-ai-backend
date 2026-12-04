@@ -161,6 +161,8 @@ class UserResponse(BaseModel):
     status: str = "active"
     email_verified: bool = False
     notify_scan_complete: bool = True
+    # sent by GET /api/user/profile; None when we have no record of it
+    password_changed_at: Optional[str] = None
     # Set only by GET /api/user/profile as a sliding-expiration renewal — a
     # fresh 7-day token issued on every successful profile check so an
     # actively-used session never hits the hard 7-day expiry. Absent

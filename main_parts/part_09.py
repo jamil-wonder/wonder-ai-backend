@@ -1,4 +1,8 @@
 # Generated from the former backend/main.py lines 3379-3822.
+from agents.phase5 import held as held_checks
+from agents.plan.home import WEEKLY_TRIGGERS as HELD_WEEKLY_TRIGGERS
+
+
 class _Phase5RunIncomplete(Exception):
     """Internal: skips the score/competitor write for an incomplete run."""
 
@@ -96,6 +100,16 @@ async def _retry_failed_phase5_items(job_doc: dict) -> None:
     scores, overall = _phase5_compute_provider_scores(results)
     health = compute_run_health(results)
     incomplete = bool(health.get("incomplete"))
+    # the competitors are ranked again, now that the missing answers are in
+    ladder = job_doc.get("market_ladder") or {"rows": [], "position": None, "measured": False}
+    try:
+        rebuilt = build_market_ladder(
+            results, job_doc.get("questions") or [], _normalize_domain(url), None,
+            [c for c in job_doc.get("deep_competitors") or [] if isinstance(c, dict) and c.get("confidence") != "target"],
+        )
+        ladder = rebuilt
+    except Exception as ladder_error:
+        print(f"[Phase5] retry market ladder failed job_id={job_id}: {ladder_error}")
     if incomplete:
         overall = None
     else:
@@ -116,6 +130,7 @@ async def _retry_failed_phase5_items(job_doc: dict) -> None:
             "provider_scores": scores,
             "overall_score": overall,
             "run_health": health,
+            "market_ladder": ladder,
             "error": (
                 "Run incomplete: some AI models could not be reached "
                 f"({', '.join(sorted(health['failed_by_provider']))}). No score was recorded."
@@ -125,6 +140,10 @@ async def _retry_failed_phase5_items(job_doc: dict) -> None:
         }},
     )
     if run_id:
+        if ladder.get("measured") and not incomplete:
+            await _scan_run_set_leg(run_id, "competitors", "ok", market_position=ladder["position"], job_id=job_id)
+        else:
+            await _scan_run_set_leg(run_id, "competitors", "skipped")
         await _scan_run_set_leg(
             run_id, "tracker", "incomplete" if incomplete else "ok", job_id=job_id,
             mention_rate=None if incomplete else compute_mention_rate(results, job_doc.get("questions") or []),
@@ -132,6 +151,11 @@ async def _retry_failed_phase5_items(job_doc: dict) -> None:
             health=health,
         )
         await _scan_run_finalize(run_id)  # a retry that succeeds is what finally unlocks the score
+        if not incomplete:
+            try:
+                await _send_held_monday_email(job_id, run_id)
+            except Exception as email_error:
+                print(f"[Held] weekly email after retry failed run={run_id}: {email_error}")
     print(f"[Phase5] retry-failed job_id={job_id} -> {'incomplete' if incomplete else 'completed'} (overall={overall})")
 
 
@@ -716,3 +740,81 @@ async def _process_phase5_job(job_doc: dict):
             },
         )
         await _scan_run_tracker_failed(job_doc, e)
+
+
+async def _send_held_monday_email(job_id: str, run_id: str) -> None:
+    """A weekly check that was held never sent its Monday email: send it now that it's complete."""
+    if scan_runs_col is None or users_col is None or businesses_col is None:
+        return
+    run = await scan_runs_col.find_one({"run_id": run_id})
+    if not run or run.get("status") != "complete" or run.get("trigger") not in HELD_WEEKLY_TRIGGERS or run.get("monday_email_sent"):
+        return
+    check = await phase5_jobs_col.find_one({"job_id": job_id})
+    business = await businesses_col.find_one({"_id": ObjectId(str(run.get("business_id")))})
+    user_doc = await users_col.find_one({"_id": ObjectId(str(run.get("user_id")))})
+    if not check or not business or not user_doc or not user_doc.get("notify_scan_complete", True):
+        return
+    # claimed first, so two workers can't both send it
+    claimed = await scan_runs_col.find_one_and_update(
+        {"run_id": run_id, "monday_email_sent": {"$ne": True}}, {"$set": {"monday_email_sent": True}})
+    if not claimed:
+        return
+    previous = await phase5_jobs_col.find_one(
+        {"business_id": str(run.get("business_id")), "job_type": "core", "model": "multi", "status": "completed",
+         "job_id": {"$ne": job_id}, "created_at": {"$lt": check.get("created_at")}},
+        sort=[("created_at", -1)],
+    )
+    sent = await send_monday_email(business=business, user_doc=user_doc, scan_run_id=run_id, check=check, previous_check=previous)
+    if not sent:
+        await scan_runs_col.update_one({"run_id": run_id}, {"$set": {"monday_email_sent": False}})
+    print(f"[Held] weekly email after retry run={run_id}: {'sent' if sent else 'not sent'}")
+
+
+async def _queue_due_retries(now: datetime) -> int:
+    """Queues the held checks whose next retry is due: only each business's latest check."""
+    if phase5_jobs_col is None:
+        return 0
+    queued = 0
+    cutoff = (now - held_checks.HOLD_FOR).isoformat()
+    cursor = phase5_jobs_col.find(
+        {"status": "incomplete", "job_type": "core", "model": "multi", "created_at": {"$gte": cutoff},
+         "run_health.incomplete_reason": "failed_answers"},
+    )
+    for job in await cursor.to_list(length=100):
+        if not held_checks.retry_due(job, now):
+            continue
+        newer = await phase5_jobs_col.find_one(
+            {"business_id": job.get("business_id"), "job_type": "core", "model": "multi", "created_at": {"$gt": job.get("created_at")}},
+            projection={"job_id": 1},
+        )
+        if newer:
+            continue
+        failed = int(compute_run_health(job.get("results") or {}).get("failed") or 0)
+        claimed = await phase5_jobs_col.find_one_and_update(
+            {"job_id": job["job_id"], "status": "incomplete"},
+            {"$set": {"status": "queued", "retry_failed_only": True, "queue_priority": 1, "processed": 0, "total": failed,
+                      "updated_at": now.isoformat()},
+             "$inc": {"auto_retries": 1}},
+        )
+        if not claimed:
+            continue
+        if scan_runs_col is not None:
+            await scan_runs_col.update_one(
+                {"run_id": job.get("scan_run_id")},
+                {"$set": {"held_for": held_checks.late_ais(job.get("run_health"))}},
+            )
+        queued += 1
+        print(f"[Held] retry {int(job.get('auto_retries') or 0) + 1} queued job_id={job['job_id']} failed_answers={failed}")
+    return queued
+
+
+async def _held_retry_loop():
+    while True:
+        try:
+            await _queue_due_retries(datetime.utcnow())
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            traceback.print_exc()
+        await asyncio.sleep(60)
+

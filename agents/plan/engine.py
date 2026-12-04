@@ -299,10 +299,42 @@ def same_subject(one: str, other: str) -> bool:
     """Two page jobs on mostly the same words would be one page written twice."""
     def words(text: str) -> set[str]:
         found = re.findall(r"[a-z0-9]+", text.lower().replace("-", ""))
-        return {w.rstrip("s") for w in found if len(w) > 2 and w not in {"add", "page", "about", "and", "the", "for", "with"}}
+        return {w.rstrip("s") for w in found if len(w) > 2 and w not in {"add", "page", "about", "and", "the", "for", "with", "your", "website"}}
 
     a, b = words(one), words(other)
     return bool(a and b) and len(a & b) / min(len(a), len(b)) >= 0.5
+
+
+def proper_case(topic: str, sources: list[str]) -> str:
+    """Gives names their capitals back ("bangladeshi" -> "Bangladeshi", "ecommerce" stays): a word
+    takes a capital only if the sources always write it with one in the middle of a sentence."""
+    seen: dict[str, set[str]] = {}
+    for text in sources:
+        for sentence in re.split(r"(?<=[.!?:])\s+|\n+", str(text or "")):
+            for word in re.findall(r"[A-Za-z][A-Za-z'’-]*", sentence)[1:]:
+                seen.setdefault(word.lower(), set()).add(word)
+
+    def fix(match: re.Match) -> str:
+        word = match.group(0)
+        forms = seen.get(word.lower()) or set()
+        return next(iter(forms)) if len(forms) == 1 and word.islower() and not next(iter(forms)).islower() else word
+
+    return re.sub(r"[A-Za-z][A-Za-z'’-]*", fix, topic)
+
+
+def page_title(topic: str) -> str:
+    """Reads correctly whatever the topic is ("about bangladeshi ecommerce platform" did not)."""
+    return f"Add a “{topic[:1].upper()}{topic[1:]}” page to your website"
+
+
+def retitled(job: dict, sources: list[str]) -> dict:
+    """Plans saved with the old "Add a page about x" wording are shown in the new one."""
+    old = "Add a page about "
+    text = str(job.get("instruction") or "")
+    if job.get("type") != "content" or not text.startswith(old):
+        return job
+    known = [*sources, *(t.get("text") for t in job.get("targets") or [])]
+    return {**job, "instruction": page_title(proper_case(text[len(old):], known))}
 
 
 def content_job(chosen: list[dict], topic: str, draft: dict, total_lost: int, social: str = "") -> dict | None:
@@ -312,7 +344,7 @@ def content_job(chosen: list[dict], topic: str, draft: dict, total_lost: int, so
     topic = re.sub(r"^(a|an|the)\s+|\s+page$", "", topic, flags=re.I)
     key = "+".join(sorted((g["id"] for g in chosen), key=lambda v: int(re.sub(r"\D", "", v) or 0)))
     job = _job(
-        "content", key, f"Add a page about {topic}", 25, content_why(chosen),
+        "content", key, page_title(proper_case(topic, [g["text"] for g in chosen])), 25, content_why(chosen),
         ["Open the draft and fill in anything in [square brackets]",
          "Add it to your website as a new page",
          "Link to it from your home page or menu"],

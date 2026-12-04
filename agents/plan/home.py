@@ -4,9 +4,12 @@ Worked out from the same stored score history and check results as the score scr
 Monday email, so "AI named you in N of 20" is the same number everywhere."""
 from __future__ import annotations
 
+from agents.phase5.scoring import provider_result_state
+
 from datetime import datetime, timedelta
 
 from . import monday
+from .standings import named_ladder
 
 WEEKLY_TRIGGERS = {"weekly", "run_now"}
 MONDAY_VIEW_FOR = timedelta(days=7)
@@ -24,11 +27,12 @@ def _when(value) -> datetime | None:
 
 
 def named_by_ai(check: dict) -> dict[str, int]:
-    """How many questions each AI named the business in."""
+    """How many questions each AI named the business in. An AI that answered none is left out."""
     counts: dict[str, int] = {}
     for result in (check.get("results") or {}).values():
         for ai, answer in ((result or {}).get("providers") or {}).items():
-            counts[ai] = counts.get(ai, 0) + (1 if isinstance(answer, dict) and answer.get("mentioned") else 0)
+            if isinstance(answer, dict) and provider_result_state(answer) == "ok":
+                counts[ai] = counts.get(ai, 0) + (1 if answer.get("mentioned") else 0)
     return counts
 
 
@@ -43,7 +47,7 @@ def with_owner_addresses(rows: list[dict], saved: list[dict]) -> list[dict]:
 
 def ranking(check: dict) -> list[dict]:
     """The measured ladder, best first (at most five, the owner always among them)."""
-    ladder = check.get("market_ladder") or {}
+    ladder = named_ladder(check)
     rows = [r for r in ladder.get("rows") or [] if isinstance(r, dict)]
     if not ladder.get("measured") or len(rows) < 2:
         return []

@@ -6,6 +6,8 @@ Rules from the brief: the subject carries the score, its movement and the plan; 
 were finished, and honest when nothing has shown yet; the first week has no movement."""
 from __future__ import annotations
 
+from agents.phase5.scoring import provider_result_state
+
 from html import escape
 
 from .engine import AI_LABELS, AI_ORDER, TYPE_LABELS, clean, join_words, plural
@@ -16,7 +18,7 @@ MAX_MOVES = 3
 def _named_by(result) -> tuple[set[str], set[str]]:
     """(AIs that answered, AIs that named the business) for one question."""
     providers = (result or {}).get("providers") if isinstance(result, dict) else None
-    answered = {k for k, v in (providers or {}).items() if isinstance(v, dict) and v.get("fetch_status", "ok") == "ok"}
+    answered = {k for k, v in (providers or {}).items() if isinstance(v, dict) and provider_result_state(v) == "ok"}
     return answered, {k for k in answered if providers[k].get("mentioned")}
 
 
@@ -50,7 +52,8 @@ def _changes(current: dict, previous: dict, qid: str) -> tuple[set[str], set[str
 
 
 def _place(job: dict) -> tuple[int, int, frozenset] | None:
-    ladder = job.get("market_ladder") or {}
+    from .standings import named_ladder
+    ladder = named_ladder(job)
     rows = [r for r in ladder.get("rows") or [] if isinstance(r, dict)]
     me = next((i for i, r in enumerate(rows) if r.get("is_user")), None)
     if not ladder.get("measured") or me is None or len(rows) < 2:
@@ -177,6 +180,38 @@ def score_line(score: float, previous_score: float | None, current: dict, previo
     return f"{first}{second}."
 
 
+def headline(score: float, previous_score: float | None, has_jobs: bool) -> str:
+    """"Up 4 this week. Here's your new plan" - the plan is only mentioned when there are jobs."""
+    moved = movement_words(score, previous_score)
+    if not moved:
+        first = f"Your Wonderscore is {round(score)}"
+    elif moved == "same as last week":
+        first = "Same score as last week"
+    else:
+        first = f"{moved[0].upper()}{moved[1:]} this week"
+    return f"{first}. Here's your new plan" if has_jobs else first
+
+
+def card_lines(score: float, previous_score: float | None, current: dict, previous: dict | None) -> tuple[str, str]:
+    """The two lines beside the score. "Up from" only when all the questions are last week's."""
+    total = len(current.get("results") or {})
+    now = named_count(current)
+    changes = []
+    named = f"AI names you in {now} of your {plural(total, 'question')}"
+    if previous and len(comparable(current, previous)) == total:
+        before = named_count(previous)
+        if before != now:
+            named = f"AI now names you in {now} of your {plural(total, 'question')}"
+            changes.append(f"{'Up' if now > before else 'Down'} from {before} last week.")
+    if previous_score is None:
+        changes.append("Your Wonderscore, out of 100.")
+    elif round(previous_score) == round(score):
+        changes.append(f"Your score stayed at {round(score)}.")
+    else:
+        changes.append(f"Your score went from {round(previous_score)} to {round(score)}.")
+    return named, " ".join(changes)
+
+
 def draft_note(job: dict) -> str:
     draft = job.get("draft") or {}
     if not draft:
@@ -188,7 +223,7 @@ def draft_note(job: dict) -> str:
 
 def build_email(
     *, name: str, business_name: str, score: float, previous_score: float | None, current: dict, previous: dict | None,
-    jobs: list[dict], finished: list[dict], plan_url: str, settings_url: str,
+    jobs: list[dict], finished: list[dict], plan_url: str, settings_url: str, late_note: str = "",
 ) -> tuple[str, str, str]:
     """-> (subject, html, text)"""
     business = clean(business_name) or "your business"
@@ -198,7 +233,7 @@ def build_email(
     worked = work_done(finished, current, previous)
     title = subject(score, previous_score, len(todo))
 
-    text = [f"Hi {clean(name) or 'there'},", "", line]
+    text = [f"Hi {clean(name) or 'there'},", "", line] + (["", late_note] if late_note else [])
     for heading, lines in (("What moved", moved), ("What your work did", worked)):
         if lines:
             text += ["", heading] + [f"- {l}" for l in lines]
@@ -212,35 +247,67 @@ def build_email(
     footer = f"You're getting this because weekly emails are on for {business}."
     text += ["", f"Open my plan: {plan_url}", "", footer, f"Change or stop these emails: {settings_url}"]
 
+    # The look of canvas EM2. Inline styles and tables only, so it holds up in mail apps.
+    p = "margin:0 0 8px 0;font-size:16px;line-height:24px;color:#3F4D46;"
+
     def block(heading: str, lines: list[str]) -> str:
         if not lines:
             return ""
-        items = "".join(f'<p style="margin:0 0 8px 0;font-size:14px;line-height:21px;color:#23211b;">{escape(l)}</p>' for l in lines)
-        return f'<h2 style="margin:22px 0 8px 0;font-size:15px;color:#15463b;">{escape(heading)}</h2>{items}'
+        items = "".join(f'<p style="{p}">{escape(l)}</p>' for l in lines)
+        return f'<div style="margin:0 0 16px 0;"><p style="{p}font-weight:600;color:#16302A;">{escape(heading)}</p>{items}</div>'
 
-    cards = "".join(
-        f'<div style="margin:0 0 10px 0;padding:14px 16px;border:1px solid #ece3d1;border-radius:14px;background:#fdfcf8;">'
-        f'<div style="font-size:12px;color:#8a8273;">{escape(TYPE_LABELS.get(j["type"], ""))} · About {int(j["minutes"])} minutes</div>'
-        f'<div style="margin-top:3px;font-size:15px;line-height:21px;font-weight:700;color:#23211b;">{escape(j["instruction"])}</div>'
-        f'<div style="margin-top:4px;font-size:13.5px;line-height:20px;color:#5a574e;">{escape(j["why"])}</div>'
-        + (f'<div style="margin-top:6px;font-size:13px;color:#15463b;font-weight:700;">{escape(draft_note(j))}</div>' if draft_note(j) else "")
-        + "</div>"
-        for j in todo
-    ) or f'<p style="font-size:14px;color:#23211b;">{escape(text[text.index("This week" + chr(39) + "s plan") + 1])}</p>'
+    rows = "".join(
+        '<tr>'
+        '<td width="40" style="padding:14px 0;border-top:1px solid #E6E1D6;vertical-align:top;">'
+        f'<div style="width:28px;height:28px;border-radius:50%;background:#EAF0EA;color:#24483C;font-size:14px;font-weight:600;line-height:28px;text-align:center;">{i}</div></td>'
+        '<td style="padding:14px 0;border-top:1px solid #E6E1D6;vertical-align:top;">'
+        f'<div style="font-size:12.5px;font-weight:600;color:#24483C;">{escape(TYPE_LABELS.get(j["type"], ""))} · {int(j["minutes"])} minutes</div>'
+        f'<div style="margin-top:3px;font-size:16px;line-height:22px;font-weight:600;color:#1C2B25;">{escape(j["instruction"])}</div>'
+        f'<div style="margin-top:3px;font-size:14.5px;line-height:21px;color:#3F4D46;">{escape(j["why"])}</div>'
+        + (f'<div style="margin-top:4px;font-size:13.5px;line-height:20px;font-weight:600;color:#24483C;">{escape(draft_note(j))}</div>' if draft_note(j) else "")
+        + '</td></tr>'
+        for i, j in enumerate(todo, 1)
+    )
+    if todo:
+        minutes = sum(int(j["minutes"]) for j in todo)
+        count = "job" if len(todo) == 1 else f"{len(todo)} jobs"
+        jobs_html = (f'<p style="margin:0 0 10px 0;font-size:16px;font-weight:600;color:#16302A;">This week&#39;s {count}, about {minutes} minutes</p>'
+                     f'<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 16px 0;">{rows}</table>')
+    else:
+        jobs_html = f'<p style="{p}">{escape(text[text.index("This week" + chr(39) + "s plan") + 1])}</p>'
 
-    html = f"""<div style="margin:0;padding:0;background:#faf8f3;">
-  <div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:0 auto;padding:24px 16px;color:#23211b;">
-    <div style="background:#ffffff;border:1px solid #ece3d1;border-radius:20px;padding:26px 24px;">
-      <div style="font-size:19px;font-weight:700;color:#15463b;">&#10022; Wonderscore</div>
-      <p style="margin:18px 0 0 0;font-size:18px;line-height:27px;font-weight:700;color:#23211b;">{escape(line)}</p>
-      {block("What moved", moved)}
-      {block("What your work did", worked)}
-      <h2 style="margin:22px 0 10px 0;font-size:15px;color:#15463b;">This week&#39;s plan</h2>
-      {cards}
-      <a href="{escape(plan_url)}" style="display:inline-block;margin-top:12px;padding:13px 24px;border-radius:12px;background:#15463b;color:#ffffff;font-size:15px;font-weight:700;text-decoration:none;">Open my plan</a>
+    heading = headline(score, previous_score, bool(todo))
+    named_line, change_line = card_lines(score, previous_score, current, previous)
+    shown = round(score)
+
+    html = f"""<div style="margin:0;padding:0;background:#E9E5DC;">
+  <div style="max-width:600px;margin:0 auto;padding:20px 12px;font-family:'DM Sans',Arial,Helvetica,sans-serif;color:#1C2B25;">
+    <div style="background:#F8F6F1;border-radius:16px;overflow:hidden;">
+      <div style="padding:18px 28px;font-family:Georgia,'Newsreader',serif;font-size:20px;color:#24483C;">&#10022; Wonderscore</div>
+      <div style="padding:0 28px 28px;">
+        <h1 style="margin:0 0 16px 0;font-family:Georgia,'Newsreader',serif;font-weight:400;font-size:30px;line-height:34px;color:#16302A;">{escape(heading)}</h1>
+        <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="background:#1F4034;border-radius:18px;margin:0 0 16px 0;">
+          <tr>
+            <td width="96" style="padding:20px 0 20px 20px;vertical-align:middle;">
+              <div style="width:78px;height:78px;border-radius:50%;border:9px solid #C6DE7C;text-align:center;line-height:78px;font-family:Georgia,'Newsreader',serif;font-size:36px;color:#FFFFFF;">{shown}</div>
+            </td>
+            <td style="padding:20px;vertical-align:middle;">
+              <div style="font-size:17px;line-height:22px;font-weight:600;color:#FFFFFF;">{escape(named_line)}</div>
+              <div style="margin-top:4px;font-size:14px;line-height:20px;color:#C9D6CD;">{escape(change_line)}</div>
+            </td>
+          </tr>
+        </table>
+        {f'<p style="{p}margin-bottom:16px;">{escape(late_note)}</p>' if late_note else ""}
+        {block("What moved", moved)}
+        {block("What your work did", worked)}
+        {jobs_html}
+        <a href="{escape(plan_url)}" style="display:inline-block;padding:15px 28px;border-radius:14px;background:#24483C;color:#FFFFFF;font-size:16px;font-weight:600;text-decoration:none;">Open my plan</a>
+      </div>
+      <div style="padding:16px 28px;border-top:1px solid #E6E1D6;font-size:13px;line-height:20px;color:#5B6660;">
+        {escape(footer)}
+        <a href="{escape(settings_url)}" style="color:#24483C;">Change or stop these emails</a>
+      </div>
     </div>
-    <p style="margin:16px 0 0 0;text-align:center;font-size:12px;line-height:18px;color:#8a8273;">{escape(footer)}<br>
-      <a href="{escape(settings_url)}" style="color:#15463b;">Change or stop these emails</a></p>
   </div>
 </div>"""
     return title, html, "\n".join(text)

@@ -113,7 +113,7 @@ PROVIDER_NAMES = ("perplexity", "chatgpt", "claude", "gemini")
 # written (J6). The failures are on our side (credits, rate limits, timeouts), so they must never be
 # reported to the client as zero.
 INCOMPLETE_FAILED_FRACTION = float(os.getenv("PHASE5_INCOMPLETE_FAILED_FRACTION", "0.25"))
-MIN_USABLE_MODELS = int(os.getenv("PHASE5_MIN_USABLE_MODELS", "3"))
+MIN_USABLE_MODELS = int(os.getenv("PHASE5_MIN_USABLE_MODELS", "4"))
 
 
 def provider_counts(results: dict, provider: str) -> tuple:
@@ -140,6 +140,14 @@ def provider_usable(ok: int, failed: int) -> bool:
 CITATIONS_MISSING_FRACTION = 0.5
 
 
+def is_unanswered_filler(pdata: dict) -> bool:
+    """Stored before failed calls were marked: the call got no reply, and the row holds only the
+    placeholder our own code wrote in its place (with nothing captured)."""
+    text = str(pdata.get("llm_response") or "")
+    return (text.startswith('For "') and "was not clearly verified in the top returned results. No strong third-party domain evidence" in text
+            and not (pdata.get("sources") or pdata.get("references") or pdata.get("source_urls")))
+
+
 def provider_result_state(pdata) -> str:
     """'ok' | 'failed' | 'not_run' for one model's answer to one question.
 
@@ -148,6 +156,8 @@ def provider_result_state(pdata) -> str:
     historical rows are read the same way as new ones.
     """
     if not isinstance(pdata, dict):
+        return "failed"
+    if is_unanswered_filler(pdata):
         return "failed"
     explicit = str(pdata.get("fetch_status") or "").strip().lower()
     if explicit in ("ok", "failed", "not_run"):
