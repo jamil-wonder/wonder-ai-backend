@@ -350,6 +350,22 @@ async def api_user_history_site_trend(
 
 # --- Existing Data Routes ---
 
+async def _fail_fast_if_unresolvable(url: str) -> None:
+    """Raises a plain 422 when the website's name does not exist (DNS says so). Anything else, including a
+    slow or timed-out lookup, is left for the real fetch to judge."""
+    import socket
+    host = urlparse(url if "://" in url else f"https://{url}").hostname or ""
+    if not host:
+        return
+    try:
+        await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM), timeout=4)
+    except socket.gaierror as e:
+        if e.errno in (getattr(socket, "EAI_NONAME", -2), 11001, 11004, -2, -5):
+            raise HTTPException(status_code=422, detail=f"We couldn't find {host}. Check the address is spelled right.")
+    except Exception:
+        return
+
+
 @app.post("/api/scrape", response_model=ScrapeResult)
 async def api_scrape(
     request: ScrapeRequest,
@@ -395,6 +411,8 @@ async def api_scrape(
                 await urls_col.insert_one(doc)
             except:
                 pass
+        # C14: an address that cannot be found at all fails in a few seconds, not after the full fetch
+        await _fail_fast_if_unresolvable(request.url)
         scrape_timeout_seconds = int(os.getenv("PHASE1_SCRAPE_TIMEOUT_SECONDS", "420"))
         print(f"[API] /api/scrape timeout budget: {scrape_timeout_seconds}s")
         result = await asyncio.wait_for(

@@ -239,7 +239,8 @@ def says_offer(page_text: str, phrase: str) -> bool:
         return bool(re.search(r"\b" + re.escape(word.lower().rstrip("s")), text))
 
     words = [w for w in re.findall(r"[A-Za-z0-9]+", plain) if len(w) > 2 and w.lower() not in _FILLER]
-    names = [w for w in words[1:] if w[0].isupper()]
+    owners = [w for w in re.findall(r"[A-Za-z0-9]+(?=[’']s\b)", phrase) if w[0].isupper()]
+    names = list(dict.fromkeys(owners + [w for w in words[1:] if w[0].isupper()]))
     if names and all(on_page(w) for w in names):
         return True
     key = [w for w in words if w.lower().rstrip("s") not in _GENERIC_OFFER] or words

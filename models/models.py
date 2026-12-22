@@ -160,6 +160,8 @@ class UserResponse(BaseModel):
     role: str = "user"
     status: str = "active"
     email_verified: bool = False
+    # C10: a guest runs setup before signing up; signing up turns the same account into a real one
+    is_guest: bool = False
     notify_scan_complete: bool = True
     # sent by GET /api/user/profile; None when we have no record of it
     password_changed_at: Optional[str] = None
@@ -188,6 +190,12 @@ class Token(BaseModel):
     access_token: str
     token_type: str
     user: UserResponse
+
+class ClaimRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+
 
 class LoginRequest(BaseModel):
     email: str

@@ -33,7 +33,8 @@ def question_list(check: dict, tracked: list[dict]) -> dict:
             rows.append({**question, "answered": len(answered), "named_by": len(named)})
     total = len(rows)
     named = sum(1 for r in rows if r["named_by"])
-    return {"questions": rows, "named": named, "total": total}
+    by_most = sum(1 for r in rows if r["named_by"] * 2 > r["answered"])
+    return {"questions": rows, "named": named, "named_by_most": by_most, "total": total}
 
 
 def plain_answer(text: str) -> str:

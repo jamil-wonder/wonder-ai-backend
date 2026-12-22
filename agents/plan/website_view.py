@@ -5,7 +5,15 @@ belongs to exactly one line here, so 100 minus the points missing from the lines
 Checklist names (canonical, sitemap, structured data) are put into plain words."""
 from __future__ import annotations
 
+from agents.phase5.question_profile import family_for
+
 from .engine import clean
+
+# C23: what is checked depends on the kind of business. A marketing agency's customers don't look for
+# opening hours or a booking button, so they are not asked for and don't cost points.
+HOURS_MATTER = {"hospitality", "health", "personal_care", "retail", "local_service", "automotive", "general"}
+BOOKING_MATTER = {"hospitality", "health", "personal_care", "local_service", "general"}
+HOURS_POINTS, BOOKING_POINTS = 15, 7
 
 
 def _n(parts: dict, key: str) -> int:
@@ -19,24 +27,29 @@ def has_parts(scrape: dict) -> bool:
     return "businessName" in (scores.get("coreIdentity") or {}) and "phone" in (scores.get("contact") or {})
 
 
-def score_lines(scrape: dict) -> list[dict]:
+def score_lines(scrape: dict, family: str = "general") -> list[dict]:
     scores = scrape.get("scores") or {}
     ident, contact = scores.get("coreIdentity") or {}, scores.get("contact") or {}
     hours, trust = scores.get("operating") or {}, scores.get("trust") or {}
     schema, tech = scores.get("schema") or {}, scores.get("technical") or {}
     lines = []
 
-    def line(key: str, title: str, checks: list[tuple[int, int, str]]) -> None:
-        """checks: (points got, points possible, what's wrong when short)."""
+    def line(key: str, title: str, checks: list[tuple[int, int, str]], names: list[str] | None = None) -> None:
+        """checks: (points got, points possible, what's wrong when short). `names` (one per check) lets a
+        combined line say only the part that is missing: "Your address", not "name, address and phone"."""
         lost = sum(most - got for got, most, _ in checks)
         detail = " ".join(why for got, most, why in checks if got < most and why)
+        if names and lost > 0:
+            short = [n for (got, most, _), n in zip(checks, names) if got < most]
+            if short:
+                title = "Your " + (short[0] if len(short) == 1 else ", ".join(short[:-1]) + " and " + short[-1])
         lines.append({"key": key, "title": title, "ok": lost <= 0, "points": max(0, lost), "detail": detail if lost > 0 else ""})
 
     line("contact", "Your name, address and phone number", [
         (_n(ident, "businessName"), 8, "We couldn't find your business name."),
         (_n(contact, "phone"), 10, "We couldn't find a phone number."),
         (_n(contact, "address"), 8, "We couldn't find an address."),
-    ])
+    ], names=["name", "phone number", "address"])
     line("email", "An email address", [(_n(contact, "email"), 7, "We couldn't find one on your site.")])
     line("description", "A short description of your business", [(_n(ident, "description"), 9, "Your home page has no description that assistants can read.")])
     line("brand", "Your logo and your site's language", [
@@ -44,11 +57,13 @@ def score_lines(scrape: dict) -> list[dict]:
         (_n(ident, "language"), 4, "Your site doesn't say which language it's in."),
     ])
     visible = _n(hours, "hoursVisible")
-    line("hours", "Your opening hours", [
-        (visible, 8, "We couldn't find them in text on your site."),
-        (_n(hours, "hoursStructured"), 7, "They aren't in the code AI reads." if visible else ""),
-    ])
-    line("booking", "A way to book online", [(_n(trust, "booking"), 7, "We couldn't find a booking link or form.")])
+    if family in HOURS_MATTER:
+        line("hours", "Your opening hours", [
+            (visible, 8, "We couldn't find them in text on your site."),
+            (_n(hours, "hoursStructured"), 7, "They aren't in the code AI reads." if visible else ""),
+        ])
+    if family in BOOKING_MATTER:
+        line("booking", "A way to book online", [(_n(trust, "booking"), 7, "We couldn't find a booking link or form.")])
     found = len(scrape.get("socialLinks") or {})
     line("social", "Links to your social pages", [
         (_n(trust, "socialLinks"), 8, f"We found {found}. Four or more gets full marks." if found else "We couldn't find any links to them."),
@@ -84,16 +99,33 @@ def bots_line(scrape: dict) -> dict | None:
 JOB_LINES = {"website:robots": "bots", "website:local-schema": "schema", "website:viewport": "phones", "website:sitemap": "pages"}
 
 
-def view(scrape: dict | None, jobs: list[dict], coming: list[dict]) -> dict:
+def adjusted_total(scrape: dict, family: str) -> float | None:
+    """The health total with the checks that don't apply to this kind of business counted as full marks,
+    so the lines listed still add up to 100 minus the total."""
+    scores = scrape.get("scores") or {}
+    total = scores.get("total")
+    if not isinstance(total, (int, float)) or not has_parts(scrape):
+        return total if isinstance(total, (int, float)) else None
+    hours, trust = scores.get("operating") or {}, scores.get("trust") or {}
+    back = 0
+    if family not in HOURS_MATTER:
+        back += max(0, HOURS_POINTS - _n(hours, "hoursVisible") - _n(hours, "hoursStructured"))
+    if family not in BOOKING_MATTER:
+        back += max(0, BOOKING_POINTS - _n(trust, "booking"))
+    return min(100, total + back)
+
+
+def view(scrape: dict | None, jobs: list[dict], coming: list[dict], category: str = "", sub_type: str = "") -> dict:
     scrape = scrape or {}
-    total = (scrape.get("scores") or {}).get("total")
+    family = family_for(category, sub_type)
+    total = adjusted_total(scrape, family)
     reached = (scrape.get("fetch") or {}).get("ok", True) is not False
     if not reached or not isinstance(total, (int, float)):
         return {"health": None, "lines": [], "detailed": False}
     if not has_parts(scrape):
         return {"health": round(total), "lines": [], "detailed": False}
 
-    lines = score_lines(scrape)
+    lines = score_lines(scrape, family)
     bots = bots_line(scrape)
     if bots:
         lines.insert(1, bots)

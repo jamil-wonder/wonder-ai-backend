@@ -98,7 +98,10 @@ async def _retry_failed_phase5_items(job_doc: dict) -> None:
     await asyncio.gather(*[_one(qid, name) for qid, name in targets])
 
     scores, overall = _phase5_compute_provider_scores(results)
-    health = compute_run_health(results)
+    # C3: after the wait, one AI still missing means the score is given from the other three
+    _started = held_checks.when(job_doc.get("created_at"))
+    _waited = _started is not None and (datetime.utcnow() - _started) >= timedelta(minutes=FALLBACK_AFTER_MINUTES)
+    health = compute_run_health(results, fallback=_waited)
     incomplete = bool(health.get("incomplete"))
     # the competitors are ranked again, now that the missing answers are in
     ladder = job_doc.get("market_ladder") or {"rows": [], "position": None, "measured": False}
@@ -146,7 +149,7 @@ async def _retry_failed_phase5_items(job_doc: dict) -> None:
             await _scan_run_set_leg(run_id, "competitors", "skipped")
         await _scan_run_set_leg(
             run_id, "tracker", "incomplete" if incomplete else "ok", job_id=job_id,
-            mention_rate=None if incomplete else compute_mention_rate(results, job_doc.get("questions") or []),
+            mention_rate=None if incomplete else compute_mention_rate(results, job_doc.get("questions") or [], await _competitor_target_profile(job_doc.get("business_id"))),
             mention_rate_margin=None if incomplete else compute_mention_rate_margin(results, job_doc.get("questions") or []),
             health=health,
         )
@@ -570,8 +573,15 @@ async def _process_phase5_job(job_doc: dict):
         # J6/A4: if too many model answers failed (credits, rate limits,
         # timeouts) the run is "incomplete": no score is written anywhere,
         # so a half-measured number can never reach a client or the trend.
-        run_health = compute_run_health(accumulated_results) if model_provider == "multi" else None
+        _started = held_checks.when(job_doc.get("created_at"))
+        _waited = _started is not None and (datetime.utcnow() - _started) >= timedelta(minutes=FALLBACK_AFTER_MINUTES)
+        run_health = compute_run_health(accumulated_results, fallback=_waited) if model_provider == "multi" else None
         run_incomplete = bool(run_health and run_health.get("incomplete"))
+        if run_health and run_health.get("models_unusable"):
+            try:
+                await _alert_team_ai_down(run_health, accumulated_results, job_doc)
+            except Exception as alert_error:
+                print(f"[Alert] could not send: {alert_error}")
         if run_incomplete:
             final_overall = None
             print(
@@ -656,7 +666,7 @@ async def _process_phase5_job(job_doc: dict):
                 await _scan_run_set_leg(scan_run_id, "competitors", "skipped")
             await _scan_run_set_leg(
                 scan_run_id, "tracker", "incomplete" if run_incomplete else "ok", job_id=job_id,
-                mention_rate=None if run_incomplete else compute_mention_rate(accumulated_results, questions),
+                mention_rate=None if run_incomplete else compute_mention_rate(accumulated_results, questions, await _competitor_target_profile(job_doc.get("business_id"))),
                 mention_rate_margin=None if run_incomplete else compute_mention_rate_margin(accumulated_results, questions),
                 health=run_health,
             )
@@ -770,6 +780,45 @@ async def _send_held_monday_email(job_id: str, run_id: str) -> None:
     print(f"[Held] weekly email after retry run={run_id}: {'sent' if sent else 'not sent'}")
 
 
+_AI_ALERT_AT: dict = {}
+AI_ALERT_EVERY_SECONDS = int(os.getenv("AI_DOWN_ALERT_EVERY_SECONDS", "21600"))
+
+
+async def _alert_team_ai_down(run_health: dict, results: dict, job_doc: dict) -> None:
+    """C1/C3: tell the team, before a customer finds out, when an AI stops answering. At most one email
+    per AI every six hours. Two or more down also says that no score was produced."""
+    down = list(run_health.get("models_unusable") or [])
+    now = time.time()
+    fresh = [p for p in down if now - _AI_ALERT_AT.get(p, 0) >= AI_ALERT_EVERY_SECONDS]
+    if not fresh:
+        return
+    for p in fresh:
+        _AI_ALERT_AT[p] = now
+    reasons = []
+    for p in fresh:
+        detail = ""
+        for row in (results or {}).values():
+            cell = ((row or {}).get("providers") or {}).get(p) or {}
+            if cell.get("error_detail") or cell.get("error"):
+                detail = str(cell.get("error_detail") or cell.get("error"))[:300]
+                break
+        reasons.append(f"- {p}: {detail or 'no reason given'}")
+    both = len(down) >= 2
+    subject = f"Wonderscore alert: {', '.join(fresh)} not answering" + (" - NO SCORE produced" if both else "")
+    body = (
+        f"{', '.join(fresh)} did not answer enough questions in a check just now.\n\n" + "\n".join(reasons) + "\n\n"
+        + ("Two or more AIs are down, so the customer got no score and was told it will be emailed.\n" if both
+           else "The customer's score is made from the other AIs once the wait is over.\n")
+        + f"\nSite: {job_doc.get('url')}\nJob: {job_doc.get('job_id')}\n"
+        + "Common causes: depleted credits, an expired or missing key, a quota, a changed model name, a timeout.\n"
+        + "Run `python check_gemini.py` on the server for Gemini."
+    )
+    to = os.getenv("OPS_ALERT_EMAIL") or CONTACT_NOTIFY_EMAIL
+    if to:
+        await send_email(to, subject, f"<pre>{body}</pre>", body)
+    print(f"[Alert] {subject}")
+
+
 async def _queue_due_retries(now: datetime) -> int:
     """Queues the held checks whose next retry is due: only each business's latest check."""
     if phase5_jobs_col is None:
@@ -780,8 +829,15 @@ async def _queue_due_retries(now: datetime) -> int:
         {"status": "incomplete", "job_type": "core", "model": "multi", "created_at": {"$gte": cutoff},
          "run_health.incomplete_reason": "failed_answers"},
     )
-    for job in await cursor.to_list(length=100):
-        if not held_checks.retry_due(job, now):
+    jobs = await cursor.to_list(length=100)
+    # C3: scores already given from three AIs keep trying the missing one
+    fallback_cursor = phase5_jobs_col.find(
+        {"status": "completed", "job_type": "core", "model": "multi", "created_at": {"$gte": cutoff},
+         "run_health.fallback_missing.0": {"$exists": True}},
+    )
+    jobs += await fallback_cursor.to_list(length=100)
+    for job in jobs:
+        if not (held_checks.retry_due(job, now) or held_checks.fallback_retry_due(job, now)):
             continue
         newer = await phase5_jobs_col.find_one(
             {"business_id": job.get("business_id"), "job_type": "core", "model": "multi", "created_at": {"$gt": job.get("created_at")}},
@@ -791,7 +847,7 @@ async def _queue_due_retries(now: datetime) -> int:
             continue
         failed = int(compute_run_health(job.get("results") or {}).get("failed") or 0)
         claimed = await phase5_jobs_col.find_one_and_update(
-            {"job_id": job["job_id"], "status": "incomplete"},
+            {"job_id": job["job_id"], "status": job.get("status")},
             {"$set": {"status": "queued", "retry_failed_only": True, "queue_priority": 1, "processed": 0, "total": failed,
                       "updated_at": now.isoformat()},
              "$inc": {"auto_retries": 1}},

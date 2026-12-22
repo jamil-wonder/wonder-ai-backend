@@ -1,4 +1,5 @@
-from agents.phase5.held import info as held_status
+from agents.phase5.question_profile import family_for
+from agents.phase5.held import info as held_status, left_out as held_left_out
 # OFF by default (0): every tracker run asks all four models afresh - that is
 # what the Search Tracker is for. Set PHASE5_SNAPSHOT_DAYS=7 only if the owner
 # explicitly wants a re-run inside that many days to re-use the stored answers
@@ -787,7 +788,8 @@ async def _latest_completed_tracker_mention(business_id: str) -> tuple:
     if not job:
         return None, None, None
     results, questions = job.get("results") or {}, job.get("questions") or []
-    return compute_mention_rate(results, questions), compute_mention_rate_margin(results, questions), job.get("job_id")
+    profile = await _competitor_target_profile(business_id)
+    return compute_mention_rate(results, questions, profile), compute_mention_rate_margin(results, questions), job.get("job_id")
 
 
 async def _latest_completed_tracker_mention_rate(business_id: str) -> float | None:
@@ -852,6 +854,27 @@ async def _emit_run_notifications(run: dict, business_name: str, score, previous
             print(f"[Notify] competitor check failed run={run_id}: {e}")
 
 
+async def _health_for_business(business_id, raw_total):
+    """C23: the website health that goes into the Wonder Score, with the checks that don't apply to this
+    kind of business (opening hours, booking) counted as full marks, exactly as the Website page shows it.
+    Falls back to the scraper's own total when the details needed are not saved."""
+    if not isinstance(raw_total, (int, float)) or businesses_col is None or not business_id:
+        return raw_total
+    try:
+        biz = await businesses_col.find_one(
+            {"_id": ObjectId(str(business_id))}, {"category": 1, "sub_type": 1, "latest_scrape_result": 1})
+        scrape = (biz or {}).get("latest_scrape_result") or {}
+        saved_total = (scrape.get("scores") or {}).get("total")
+        if not isinstance(saved_total, (int, float)) or round(saved_total) != round(raw_total):
+            return raw_total  # the saved scan isn't the one this score came from
+        family = family_for((biz or {}).get("category") or "", (biz or {}).get("sub_type") or "")
+        adjusted = website_view.adjusted_total(scrape, family)
+        return adjusted if isinstance(adjusted, (int, float)) else raw_total
+    except Exception as e:
+        print(f"[ScanRun] health adjustment failed for {business_id}: {e}")
+        return raw_total
+
+
 async def _scan_run_finalize(run_id) -> dict | None:
     """Decide the run's final status and, only if it is COMPLETE and every input
     exists, compute + store the Wonder Score. Safe to call again after a retry:
@@ -897,6 +920,7 @@ async def _scan_run_finalize(run_id) -> dict | None:
                 technical = (biz or {}).get("latest_phase1_score")
             except Exception:
                 technical = None
+        technical = await _health_for_business(business_id, technical)
         mention_rate = tracker.get("mention_rate") if tracker.get("status") == "ok" else None
         mention_margin = tracker.get("mention_rate_margin") if tracker.get("status") == "ok" else None
         # E1: remember WHICH Search Tracker run this score was built from, so a
@@ -987,6 +1011,18 @@ async def _scan_run_active_for(business_ids: list) -> dict:
     ).sort("created_at", -1)
     async for run in cursor:
         out.setdefault(run["business_id"], {"run_id": run["run_id"], "trigger": run.get("trigger"), "started_at": run.get("created_at")})
+    # C2: a check held for a late AI is still a check in progress. Without this Home said "your first
+    # check hasn't run yet" and the answers already collected looked thrown away.
+    held_cutoff = (datetime.utcnow() - timedelta(hours=48)).isoformat() + "Z"
+    held_cursor = scan_runs_col.find(
+        {"business_id": {"$in": [str(b) for b in business_ids]}, "status": "incomplete", "created_at": {"$gte": held_cutoff}},
+        {"_id": 0, "run_id": 1, "business_id": 1, "trigger": 1, "created_at": 1, "legs": 1},
+    ).sort("created_at", -1)
+    async for run in held_cursor:
+        if run["business_id"] in out:
+            continue
+        if await _held_info_for(run.get("legs") or {}):
+            out[run["business_id"]] = {"run_id": run["run_id"], "trigger": run.get("trigger"), "started_at": run.get("created_at"), "held": True}
     return out
 
 
@@ -1102,6 +1138,7 @@ async def _ensure_wonder_scores(docs: list) -> None:
         technical = doc.get("latest_phase1_score")
         if not isinstance(technical, (int, float)):
             continue
+        technical = await _health_for_business(doc.get("_id"), technical)
         mention_rate, mention_margin, _backfill_job_id = await _latest_completed_tracker_mention(str(doc.get("_id")))
         score = compute_wonder_score(mention_rate, technical, 0)
         if score is None:

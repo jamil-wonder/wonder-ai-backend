@@ -17,8 +17,8 @@ def job(**kw):
 class Held(unittest.TestCase):
     def test_retries_wait_longer_each_time_and_then_stop(self):
         self.assertTrue(held.retry_due(job(), NOW))
-        self.assertFalse(held.retry_due(job(updated_at="2026-12-07T11:58:00Z"), NOW))
-        self.assertFalse(held.retry_due(job(auto_retries=3), NOW))  # needs an hour
+        self.assertFalse(held.retry_due(job(updated_at="2026-12-07T11:59:30Z"), NOW))
+        self.assertFalse(held.retry_due(job(auto_retries=3), NOW))  # needs 15 minutes
         self.assertFalse(held.retry_due(job(auto_retries=len(held.RETRY_AFTER_MIN), updated_at="2026-12-07T01:00:00Z"), NOW))
 
     def test_old_manual_or_other_kinds_of_unfinished_checks_are_left_alone(self):

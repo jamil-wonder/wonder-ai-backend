@@ -4,6 +4,7 @@ Worked out from the same stored score history and check results as the score scr
 Monday email, so "AI named you in N of 20" is the same number everywhere."""
 from __future__ import annotations
 
+from agents.phase5.held import left_out
 from agents.phase5.scoring import provider_result_state
 
 from datetime import datetime, timedelta
@@ -84,6 +85,7 @@ def summary(history: list[dict], check: dict | None, previous_check: dict | None
         "score": score,
         "previous_score": _num((before or {}).get("score")) if previous else None,
         "named": named,
+        "named_by_most": monday.named_by_most_count(check),
         "total": total,
         "previous_named": monday.named_count(previous) if same_questions else None,
         "health": health,
@@ -93,6 +95,7 @@ def summary(history: list[dict], check: dict | None, previous_check: dict | None
         "checked_at": latest.get("created_at"),
         "weekly": weekly,
         "by_ai": named_by_ai(check),
+        "left_out": left_out(check.get("run_health")),
         "ranking": ranking(check),
         "work": monday.work_items(finished, check, previous) if weekly else [],
     }

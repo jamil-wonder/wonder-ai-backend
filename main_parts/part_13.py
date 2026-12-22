@@ -8,7 +8,7 @@ from agents.plan.build import rival_names as plan_rival_names
 from agents.plan import questions_view
 from agents import account_delete
 from agents.plan import website_view
-from agents.phase5.held import late_note as held_late_note
+from agents.phase5.held import late_note as held_late_note, left_out as held_left_out
 from agents.plan import past as plan_past
 from agents.plan import standings as plan_standings
 from agents.plan.standings import named_ladder as plan_named_ladder
@@ -116,7 +116,7 @@ async def api_home(business_id: str, current_user: dict = Depends(get_current_us
     out = home_summary(history, check, previous, finished, datetime.utcnow())
     if out is not None:
         out["market"] = _run_market_place(plan_named_ladder(check))
-        latest_health = website_view.view(business.get("latest_scrape_result"), [], [])["health"]
+        latest_health = website_view.view(business.get("latest_scrape_result"), [], [], business.get("category") or "", business.get("sub_type") or "")["health"]
         if latest_health is not None:
             out["health"] = latest_health
         out["ranking"] = home_addresses(out["ranking"], business.get("systemCompetitors"))
@@ -210,7 +210,10 @@ async def send_monday_email(*, business: dict, user_doc: dict, scan_run_id: str,
         previous_score=float(previous_score) if isinstance(previous_score, (int, float)) else None,
         current=check, previous=previous_check, jobs=(plan or {}).get("jobs") or [], finished=finished,
         plan_url=f"{frontend_url}/plan?business={business_id}", settings_url=f"{frontend_url}/settings?tab=account",
-        late_note=held_late_note((run or {}).get("held_for"), (run or {}).get("created_at"), (run or {}).get("completed_at")),
+        late_note=" ".join(x for x in (
+            (held_left_out(check.get("run_health")) or {}).get("message", ""),
+            held_late_note((run or {}).get("held_for"), (run or {}).get("created_at"), (run or {}).get("completed_at")),
+        ) if x),
     )
     return await send_email(to_email, subject, html_body, text_body)
 
@@ -406,6 +409,7 @@ async def send_first_score_email(*, user_doc: dict, business_id: str, business_n
         name=user_doc.get("name", ""), business_name=business_name, score=float(score), named=named, total=len(asked),
         first_job=first_job, plan_url=f"{frontend_url}/setup?ready={business_id}",
         settings_url=f"{frontend_url}/settings?tab=account",
+        left_out_note=(held_left_out(check.get("run_health")) or {}).get("message", ""),
     )
     return await send_email(to_email, subject, html_body, text_body, reply_to=CONTACT_NOTIFY_EMAIL)
 
@@ -455,7 +459,7 @@ async def api_website(business_id: str, current_user: dict = Depends(get_current
     """The Website page: health with the lines it is made of, and each AI's own description."""
     business = await _plan_business(business_id, current_user)
     plan = await _plan_latest(business_id) or {}
-    out = website_view.view(business.get("latest_scrape_result"), plan.get("jobs") or [], plan.get("coming") or [])
+    out = website_view.view(business.get("latest_scrape_result"), plan.get("jobs") or [], plan.get("coming") or [], business.get("category") or "", business.get("sub_type") or "")
     insights = (business.get("latest_analysis") or {}).get("insights") or []
     out["descriptions"] = [i.get("raw") for i in insights if isinstance(i, dict) and isinstance(i.get("raw"), dict)]
     out["checked_at"] = business.get("latest_phase1_at")

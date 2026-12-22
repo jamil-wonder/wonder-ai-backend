@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 # minutes to wait before each automatic retry: soon at first, then every three hours (about a day)
-RETRY_AFTER_MIN = [5, 15, 30, 60, 180, 180, 180, 180, 180, 180]
+RETRY_AFTER_MIN = [1, 2, 2, 15, 30, 60, 180, 180, 180, 180]
 HOLD_FOR = timedelta(hours=48)
 LATE_NOTE_AFTER = timedelta(hours=3)  # "say which AI was late if it is more than a few hours"
 LABELS = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini", "perplexity": "Perplexity"}
@@ -52,6 +52,20 @@ def retry_due(job: dict, now: datetime) -> bool:
     return bool(last and now - last >= timedelta(minutes=RETRY_AFTER_MIN[tries]))
 
 
+def fallback_retry_due(job: dict, now: datetime) -> bool:
+    """C3: a score already given from three AIs keeps asking the missing one in the background, so the
+    score can be updated when it answers."""
+    tries = int(job.get("auto_retries") or 0)
+    health = job.get("run_health") or {}
+    started = when(job.get("created_at"))
+    if job.get("status") != "completed" or not health.get("fallback_missing") or tries >= len(RETRY_AFTER_MIN):
+        return False
+    if not started or now - started >= HOLD_FOR:
+        return False
+    last = when(job.get("updated_at"))
+    return bool(last and now - last >= timedelta(minutes=RETRY_AFTER_MIN[tries]))
+
+
 def info(job: dict | None, now: datetime) -> dict | None:
     """What the app says while a score is held; None when nothing is being held."""
     if not job or not can_retry(job, now):
@@ -73,3 +87,12 @@ def late_note(held_for: list[str] | None, created_at, completed_at) -> str:
         return ""
     names = join([LABELS[a] for a in ais])
     return f"{names} {'was' if len(ais) == 1 else 'were'} late answering, so we waited. That's why these results took longer than usual."
+
+
+def left_out(health: dict | None) -> dict | None:
+    """C3: which AI a fallback score was made without, in the words the score screen, Home and the email use."""
+    ais = [a for a in LABELS if a in ((health or {}).get("fallback_missing") or [])]
+    if not ais:
+        return None
+    names = join([LABELS[a] for a in ais])
+    return {"ais": ais, "message": f"{names} didn't answer this time, so this score is from three AIs. We'll add it when it does."}

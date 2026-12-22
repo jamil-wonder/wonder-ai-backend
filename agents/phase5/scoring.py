@@ -1,4 +1,5 @@
 import os
+import re
 
 
 def score_from_position(position: int | None) -> int:
@@ -114,6 +115,10 @@ PROVIDER_NAMES = ("perplexity", "chatgpt", "claude", "gemini")
 # reported to the client as zero.
 INCOMPLETE_FAILED_FRACTION = float(os.getenv("PHASE5_INCOMPLETE_FAILED_FRACTION", "0.25"))
 MIN_USABLE_MODELS = int(os.getenv("PHASE5_MIN_USABLE_MODELS", "4"))
+# C3 (decided 16 Dec): when exactly one AI still has not answered after about five minutes of retrying,
+# the score is made from the other three and says which one was left out. Two or more failing = no score.
+FALLBACK_MIN_USABLE_MODELS = 3
+FALLBACK_AFTER_MINUTES = int(os.getenv("PHASE5_FALLBACK_AFTER_MINUTES", "5"))
 
 
 def provider_counts(results: dict, provider: str) -> tuple:
@@ -181,7 +186,32 @@ def question_weight(category) -> int:
     return 1 if str(category or "").strip().lower() == "branded" else 2
 
 
-def compute_mention_rate(results: dict, questions: list | None) -> float | None:
+_GENERIC_TYPE_WORDS = {"services", "service", "professional", "business", "company", "general", "other", "and", "the", "for"}
+
+
+def _stem_words(text: str) -> set[str]:
+    return {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", str(text or "").lower())} - _GENERIC_TYPE_WORDS
+
+
+def described_correctly(answer_text: str, profile: dict | None) -> bool:
+    """C30 (decided 16 Dec): for a question that names the business, the AI naming it back proves
+    nothing. It counts only when the answer gets the business right: the right place and the right
+    kind of business. With nothing on file to check against, naming it is all we can ask."""
+    prof = profile or {}
+    text = str(answer_text or "").lower()
+    if not text:
+        return False
+    place = [t for t in re.split(r"[,;/|]|\s-\s", str(prof.get("location") or "").lower()) for t in [t.strip(), *t.split()]]
+    place = [t for t in place if len(t) >= 4 and t not in ("united", "kingdom", "england", "great", "britain")]
+    if place and not any(t in text for t in place):
+        return False
+    kind = _stem_words(f"{prof.get('sub_type') or ''} {prof.get('category') or ''}")
+    if kind and not any(w in text for w in kind):
+        return False
+    return True
+
+
+def compute_mention_rate(results: dict, questions: list | None, profile: dict | None = None) -> float | None:
     """Weighted share (0-100) of questions where the business was mentioned,
     averaged over the models whose answers actually came back (A4: failed and
     not-run answers are missing data, so they are left out). None when no
@@ -192,6 +222,8 @@ def compute_mention_rate(results: dict, questions: list | None) -> float | None:
         if isinstance(q, dict):
             weight_by_qid[str(q.get("id"))] = question_weight(q.get("category") or q.get("type"))
 
+    branded_ids = {str(q.get("id")) for q in (questions or []) if isinstance(q, dict)
+                   and str(q.get("category") or q.get("type") or "").strip().lower() == "branded"}
     per_model_rates = []
     for provider in PROVIDER_NAMES:
         if not provider_usable(*provider_counts(rows, provider)):
@@ -206,6 +238,8 @@ def compute_mention_rate(results: dict, questions: list | None) -> float | None:
             w = weight_by_qid.get(str(qid), 2)
             answered_w += w
             vote = pdata.get("vote") if isinstance(pdata.get("vote"), dict) else None
+            if profile and str(qid) in branded_ids and pdata.get("llm_response") and not described_correctly(pdata.get("llm_response"), profile):
+                continue  # C30: it named the business but did not describe it correctly
             if vote and (vote.get("of") or 0) > 1:
                 # A5: the model was asked several times - count the share of
                 # answers that mentioned us, not a coin-flip yes/no, so a
@@ -292,7 +326,7 @@ def compute_wonder_score(mention_rate, technical_score, market_position) -> floa
     return ((total + 500) // 1000) / 10
 
 
-def compute_run_health(results: dict) -> dict:
+def compute_run_health(results: dict, *, fallback: bool = False) -> dict:
     """Count ok / failed / not_run model results across a whole multi-model run."""
     counts = {"ok": 0, "failed": 0, "not_run": 0}
     failed_by_provider: dict[str, int] = {}
@@ -327,6 +361,13 @@ def compute_run_health(results: dict) -> dict:
     usable = [name for name in asked if provider_usable(*per_model[name])]
     unusable = [name for name in asked if name not in usable]
     needed = min(MIN_USABLE_MODELS, len(asked))
+    # C3: after the wait, one missing AI is left out rather than holding the score for ever
+    fallback_applied = bool(
+        fallback and len(asked) >= FALLBACK_MIN_USABLE_MODELS + 1 and len(usable) < needed
+        and len(usable) >= FALLBACK_MIN_USABLE_MODELS and len(unusable) == 1
+    )
+    if fallback_applied:
+        needed = FALLBACK_MIN_USABLE_MODELS
     too_many_failed = bool(asked) and len(usable) < needed
     return {
         **counts,
@@ -335,6 +376,8 @@ def compute_run_health(results: dict) -> dict:
         "models_asked": asked,
         "models_usable": usable,
         "models_unusable": unusable,
+        "fallback_missing": unusable if fallback_applied else [],
+        "two_or_more_failed": len(unusable) >= 2,
         "citations_missing": citations_missing,
         "citations_missing_fraction": round(cm_fraction, 4),
         "citations_missing_by_provider": citations_missing_by_provider,

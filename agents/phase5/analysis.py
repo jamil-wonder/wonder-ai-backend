@@ -1,4 +1,5 @@
 import asyncio
+import os
 import re
 from google import genai
 from google.genai import types
@@ -1301,6 +1302,21 @@ def _empty_provider_result(error: str | None = None, detail: str | None = None) 
     return payload
 
 
+def _forced_failure(provider: str, url: str) -> bool:
+    """Test switch (boss, 16 Dec): make one AI fail on purpose for one test site, so the fallback can be
+    checked properly. PHASE5_FORCE_FAIL="gemini@thewonderagency.co" (comma-separated provider@domain).
+    Unset in production, so it does nothing there."""
+    raw = os.getenv("PHASE5_FORCE_FAIL", "").strip().lower()
+    if not raw:
+        return False
+    domain = re.sub(r"^https?://(www\.)?", "", str(url or "").lower()).split("/")[0]
+    for item in raw.split(","):
+        name, _, site = item.strip().partition("@")
+        if name == provider and (not site or site.removeprefix("www.") == domain):
+            return True
+    return False
+
+
 def _safe_provider_result(raw: dict | Exception | None) -> dict:
     if isinstance(raw, Exception):
         return _empty_provider_result(str(raw), getattr(raw, "detail", None))
@@ -1410,6 +1426,8 @@ async def analyze_single_question_multi(
     target_context = await _fetch_page_context(url)
 
     async def _call_provider(provider: str):
+        if _forced_failure("chatgpt" if provider == "openai" else provider, url):
+            return _empty_provider_result("Switched off on purpose for testing", "PHASE5_FORCE_FAIL")
         async def _once():
             return await _run_with_backoff(
                 url=url,

@@ -197,6 +197,42 @@ async def wednesday_reminder_scheduler():
             print(f"[Scheduler] Midweek reminder pass failed: {e}")
 
 
+GUEST_KEEP_DAYS = int(os.getenv("GUEST_ACCOUNT_KEEP_DAYS", "7"))
+
+
+async def _delete_abandoned_guests(now: datetime) -> int:
+    """C10: someone who started setup and never saved their score leaves a guest account behind.
+    After GUEST_KEEP_DAYS they are removed with everything they own. Only ever matches accounts still
+    marked is_guest (claiming one clears that), so a real customer can't be caught by this."""
+    if users_col is None or businesses_col is None:
+        return 0
+    cutoff = (now - timedelta(days=GUEST_KEEP_DAYS)).isoformat()
+    removed = 0
+    async for guest in users_col.find({"is_guest": True, "created_at": {"$lt": cutoff}}, {"_id": 1}):
+        names = [*account_delete.OWNED, "users_col", "businesses_col"]
+        collections = {name: globals().get(name) for name in names}
+        try:
+            await account_delete.delete_account(collections, str(guest["_id"]), guest["_id"])
+            removed += 1
+        except Exception as e:
+            print(f"[Guests] could not remove {guest['_id']}: {e}")
+    if removed:
+        print(f"[Guests] removed {removed} abandoned guest account(s) older than {GUEST_KEEP_DAYS} days")
+    return removed
+
+
+async def _guest_cleanup_loop():
+    await asyncio.sleep(120)
+    while True:
+        try:
+            await _delete_abandoned_guests(datetime.utcnow())
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            traceback.print_exc()
+        await asyncio.sleep(6 * 3600)
+
+
 async def _run_weekly_business_pipeline(biz_doc: dict, week_id: str, trigger: str = "weekly") -> None:
     """One business's full weekly pipeline: Phase 1 re-crawl, scan-complete
     email, weekly blogs, and (if it has a locked baseline) the Search
@@ -827,6 +863,7 @@ async def run_worker():
         asyncio.create_task(wednesday_reminder_scheduler()),
         asyncio.create_task(_manual_run_worker_loop()),
         asyncio.create_task(_held_retry_loop()),
+        asyncio.create_task(_guest_cleanup_loop()),
     ]
     if phase5_jobs_col is not None:
         tasks.extend(

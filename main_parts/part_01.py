@@ -80,6 +80,7 @@ from models.phase5_models import (
 )
 from agents.phase5.config import PHASE5_ENABLE_GEMINI, PHASE5_QUESTION_GEN_TIMEOUT_SEC
 from agents.phase5.analysis import _safe_provider_result
+from agents.phase5.scoring import FALLBACK_AFTER_MINUTES
 from agents.phase5_agent import (
     generate_brand_questions,
     generate_preview_questions,
@@ -103,9 +104,10 @@ from agents.phase5_agent import (
     _estimate_target_visibility_score,
     _normalize_domain,
 )
-from models import UserCreate, UserResponse, Token, LoginRequest
+from models import UserCreate, UserResponse, Token, LoginRequest, ClaimRequest
 from models import ForgotPasswordRequest, ResetCheckRequest, ResetPasswordRequest
 import password_reset as pwreset
+from agents import account_delete
 import notifications as notif
 from blog_readability import readability_of_sections
 from models import BusinessResponse, BusinessUpsertRequest, BusinessExtraLocationsRequest
@@ -122,6 +124,7 @@ import traceback
 import uvicorn
 import copy
 import os
+import time
 import uuid
 import json
 import re
@@ -504,6 +507,8 @@ EMAIL_VERIFICATION_RESEND_COOLDOWN_SECONDS = 120
 
 
 async def send_email(to_email: str, subject: str, html_body: str, text_body: str, reply_to: str | None = None) -> bool:
+    if str(to_email or "").lower().endswith(".invalid"):
+        return False  # a guest has no address yet (C10)
     if not SMTP_USER or not SMTP_PASSWORD:
         print(f"[Email] SMTP not configured — skipping send to {to_email} ({subject})")
         return False

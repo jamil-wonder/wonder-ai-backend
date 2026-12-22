@@ -8,7 +8,7 @@ from .engine import clean
 
 
 def build(*, name: str, business_name: str, score: float, named: int, total: int, first_job: str,
-          plan_url: str, settings_url: str) -> tuple[str, str, str]:
+          plan_url: str, settings_url: str, left_out_note: str = "") -> tuple[str, str, str]:
     score = round(score)
     left = max(0, total - named)
     business = business_name or "your business"
@@ -26,16 +26,19 @@ def build(*, name: str, business_name: str, score: float, named: int, total: int
         f"Your Wonderscore: {score} out of 100",
         f"{named_line}. {left_line}", "",
     ]
+    if left_out_note:
+        text += [left_out_note, ""]
     if first_line:
         text += [first_line, ""]
     text += [f"See my score and plan: {plan_url}", "",
-             "We'll check again every week and send you a new short plan.", "",
+             "We'll check again every Monday and send you a new short plan.", "",
              f"You're getting this because you checked {business} on Wonderscore.",
              f"Change or stop these emails: {settings_url}"]
 
     p = 'style="margin:0 0 16px 0;font-size:16px;line-height:24px;color:#3F4D46;"'
     first_html = (f'<p {p}><strong style="color:#16302A;">The first thing to fix:</strong> '
                   f'{escape(first[0].lower() + first[1:])}. It&#39;s first in your plan.</p>') if first else ""
+    left_out_html = f'<p {p}>{escape(left_out_note)}</p>' if left_out_note else ""
     html = f"""<div style="margin:0;padding:0;background:#E9E5DC;">
   <div style="max-width:600px;margin:0 auto;padding:20px 12px;font-family:'DM Sans',Arial,Helvetica,sans-serif;color:#1C2B25;">
     <div style="background:#F8F6F1;border-radius:16px;overflow:hidden;">
@@ -55,9 +58,10 @@ def build(*, name: str, business_name: str, score: float, named: int, total: int
             </td>
           </tr>
         </table>
+        {left_out_html}
         {first_html}
         <a href="{escape(plan_url)}" style="display:inline-block;margin:0 0 16px 0;padding:15px 28px;border-radius:14px;background:#24483C;color:#FFFFFF;font-size:16px;font-weight:600;text-decoration:none;">See my score and plan</a>
-        <p style="margin:0;font-size:16px;line-height:24px;color:#3F4D46;">We&#39;ll check again every week and send you a new short plan.</p>
+        <p style="margin:0;font-size:16px;line-height:24px;color:#3F4D46;">We&#39;ll check again every Monday and send you a new short plan.</p>
       </div>
       <div style="padding:16px 28px;border-top:1px solid #E6E1D6;font-size:13px;line-height:20px;color:#5B6660;">
         You&#39;re getting this because you checked {escape(business)} on Wonderscore.

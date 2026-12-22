@@ -169,6 +169,73 @@ async def api_otp_verify(request: OtpVerifyRequest):
     return Token(access_token=access_token, token_type="bearer", user=user_response)
 
 
+# C10 (decided 16 Dec): sign-up happens during the wait for the first score, not before the welcome
+# screen. Setup runs on a guest account (no email yet); "Save your score and get your plan" turns that same
+# account into a real one, so nothing collected is lost. A guest can't sign back in (it has no password
+# anyone knows), so it is only ever a way to start.
+GUEST_EMAIL_DOMAIN = "guest.wonderscore.invalid"
+GUEST_PER_HOUR = int(os.getenv("GUEST_ACCOUNTS_PER_IP_PER_HOUR", "6"))
+_guest_starts: dict = {}
+
+
+def is_guest_email(email: str) -> bool:
+    return str(email or "").lower().endswith("@" + GUEST_EMAIL_DOMAIN)
+
+
+@app.post("/api/auth/guest", response_model=Token)
+async def api_guest_start(request: Request):
+    ip = _get_public_client_ip(request)
+    now = time.time()
+    recent = [t for t in _guest_starts.get(ip, []) if now - t < 3600]
+    if len(recent) >= GUEST_PER_HOUR:
+        raise HTTPException(status_code=429, detail="Too many new checks started from this connection. Please try again later.")
+    _guest_starts[ip] = recent + [now]
+    guest_id = uuid.uuid4().hex
+    email = f"guest-{guest_id}@{GUEST_EMAIL_DOMAIN}"
+    doc = {
+        "name": "",
+        "email": email,
+        "hashed_password": get_password_hash(uuid.uuid4().hex + uuid.uuid4().hex),
+        "role": "user",
+        "status": "active",
+        "email_verified": False,
+        "is_guest": True,
+        "created_at": datetime.utcnow().isoformat(),
+    }
+    result = await users_col.insert_one(doc)
+    user_id = str(result.inserted_id)
+    token = create_access_token(data={"sub": email, "id": user_id}, expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    return Token(
+        access_token=token, token_type="bearer",
+        user=UserResponse(id=user_id, name="", email=email, created_at=doc["created_at"], role="user", status="active",
+                          email_verified=False, is_guest=True),
+    )
+
+
+@app.post("/api/auth/claim", response_model=OtpRequiredResponse)
+async def api_guest_claim(request: ClaimRequest, current_user: dict = Depends(get_current_user)):
+    """A guest gives a name, email and password; a code is emailed, and /api/auth/otp/verify finishes it
+    on the same account, so the business and the check already running are kept."""
+    user_doc = await users_col.find_one({"_id": ObjectId(current_user["id"])})
+    if not user_doc or not user_doc.get("is_guest"):
+        raise HTTPException(status_code=400, detail="This account is already set up.")
+    normalized_email = validate_signup_email(request.email)
+    password_issue = pwreset.password_problem(request.password)
+    if password_issue:
+        raise HTTPException(status_code=422, detail=password_issue)
+    if await users_col.find_one({"email": normalized_email}):
+        raise HTTPException(status_code=400, detail="Email already registered")
+    await users_col.update_one(
+        {"_id": user_doc["_id"]},
+        {"$set": {"name": request.name.strip(), "email": normalized_email, "hashed_password": get_password_hash(request.password),
+                  "password_changed_at": datetime.utcnow().isoformat(), "email_verified": False, "is_guest": False,
+                  "claimed_at": datetime.utcnow().isoformat()}},
+    )
+    if not await send_verification_email(normalized_email, request.name, current_user["id"], purpose="signup"):
+        raise HTTPException(status_code=502, detail="We couldn't send the code just now. Try again shortly.")
+    return OtpRequiredResponse(email=normalized_email, message="We sent a verification code to your email.")
+
+
 @app.post("/api/auth/otp/resend")
 async def api_otp_resend(request: OtpResendRequest):
     if email_verifications_col is None:
@@ -299,6 +366,7 @@ async def api_user_profile(current_user: dict = Depends(get_current_user)):
         role=user.get("role", "user"),
         status=user.get("status", "active"),
         email_verified=user.get("email_verified", False),
+        is_guest=bool(user.get("is_guest")),
         notify_scan_complete=user.get("notify_scan_complete", True),
         password_changed_at=str(user.get("password_changed_at") or "") or None,
         access_token=fresh_token,
@@ -1272,7 +1340,8 @@ async def api_user_business_first_run(business_id: str, request: FirstRunRequest
     except Exception:
         user_key = current_user["id"]
     user_doc = await users_col.find_one({"_id": user_key}) if users_col is not None else None
-    if not user_doc or not user_doc.get("email_verified"):
+    # a guest (C10) may run the first check; they confirm their email while they wait
+    if not user_doc or not (user_doc.get("email_verified") or user_doc.get("is_guest")):
         raise HTTPException(status_code=403, detail="Please confirm your email address first - we sent you a code.")
     items = [q for q in request.questions if q.query.strip()]
     if not items:
@@ -1392,6 +1461,7 @@ async def api_scan_run_status(run_id: str, current_user: dict = Depends(get_curr
         "run_id": run_id,
         "status": run.get("status"),
         "held": await _held_info_for(legs),
+        "left_out": held_left_out(tracker.get("health")),
         "created_at": run.get("created_at"),
         "completed_at": run.get("completed_at"),
         "legs": {n: {k: v for k, v in (legs.get(n) or {}).items() if k in ("status", "error", "http_status", "score", "pages")} for n in _LEG_LABELS if n in legs},

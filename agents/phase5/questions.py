@@ -115,6 +115,21 @@ _CLAIM_WORDS = [
 ]
 
 
+# C4 (boss, 16 Dec): a question has to be one whose answer NAMES businesses. Questions about prices,
+# process or how something works in general get a general answer that names nobody, so they can never be won.
+_UNNAMEABLE = re.compile(
+    r"\b(how much|what (?:do|does|would|will) .{0,60}\b(?:charge|cost)s?|(?:cost|price|pricing|fees?|rates?)\b.{0,20}\b(?:of|for|to)\b|"
+    r"how (?:do|does|can|should) .{0,60}\b(?:run|work|works|plan|approach|manage)\b|what is the (?:average|typical)|"
+    r"how long does|what does .{0,40} involve)",
+    re.I,
+)
+
+
+def unnameable_question(text: str) -> bool:
+    """True for a question about prices, process or how things work - one that can't be answered with a business name."""
+    return bool(_UNNAMEABLE.search(_text(text)))
+
+
 def invented_claim(text: str, support_text: str) -> str | None:
     """The first claim word in `text` that the profile text does not contain, else None."""
     low, support = _text(text).lower(), _text(support_text).lower()
@@ -404,7 +419,7 @@ async def generate_brand_questions(
     ])
 
     def _bad_wording(text: str) -> bool:
-        return verbatim_category_label(text, category, services) or invented_claim(text, support_text) is not None
+        return unnameable_question(text) or verbatim_category_label(text, category, services) or invented_claim(text, support_text) is not None
 
     avoid_questions = ctx.get("avoidQuestions") if isinstance(ctx.get("avoidQuestions"), list) else []
     avoid_questions = [_clean_question(item) for item in avoid_questions if _text(item)][:30]
@@ -521,6 +536,8 @@ Required structure:
 Important quality rules:
 - Do not write thin generic prompts that could apply to any business.
 - Do not write broken prompts such as "Best options for <business name>?".
+- Every question must be one whose answer NAMES businesses ("who", "which", "recommend", "best"). NEVER ask about prices, fees, costs, how something works or how an industry runs campaigns - those get a general answer that names nobody.
+- Write the way people really type into an AI: lowercase, first person, conversational, often with a detail about their own situation. Good: "who's good at marketing for restaurants in london", "we run two hotels in kent, who could do our social media and seo". Bad: "Which hospitality marketing agencies in London specialise in restaurants, hotels and bars?".
 - Do not write general advice prompts such as "What should I look for...", "How do I compare...", "How do I check...", or "What is the best way to...".
 - Every question must carry a real buyer intent for THIS kind of business. The intents that matter here: {intent_text}.
 {wording_rule}- Prefer natural full questions a real customer would type into Google, ChatGPT, Claude, or Perplexity.
@@ -847,7 +864,7 @@ async def suggest_extra_questions(
     Services: {", ".join(services) or "unknown"}
 
     Suggest {count} MORE questions a real customer might ask an AI assistant. Mix: 2 "branded" (name {brand}), 2 "nonBranded" (no business name), {last_group}.
-    Rules: each ends with "?"; natural everyday wording - never paste the category label "{category}"; use only facts in the description/services above (no awards, stars, ratings, "luxury", prices); do not repeat or lightly reword these:
+    Rules: each ends with "?"; natural everyday wording - never paste the category label "{category}"; use only facts in the description/services above (no awards, stars, ratings, "luxury", prices); every question must name businesses in its answer (never about prices or how things work); write like people type: lowercase, first person, conversational; do not repeat or lightly reword these:
     {existing_lines}
     Return JSON only: {{"questions": [{{"type": "branded|nonBranded|localSeo", "text": "..."}}]}}
     """

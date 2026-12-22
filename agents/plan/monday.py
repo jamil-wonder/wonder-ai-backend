@@ -39,6 +39,19 @@ def named_count(job: dict, ids=None) -> int:
     return sum(1 for q in (ids if ids is not None else results) if _named_by(results.get(q))[1])
 
 
+def named_by_most_count(job: dict, ids=None) -> int:
+    """C31: questions where MORE THAN HALF of the AIs that answered named the business. The headline
+    "named in 14 of 20" counts a question when any one AI named you, which hides that for most of them
+    only one AI did."""
+    results = job.get("results") or {}
+    total = 0
+    for q in (ids if ids is not None else results):
+        answered, named = _named_by(results.get(q))
+        if answered and len(named) * 2 > len(answered):
+            total += 1
+    return total
+
+
 def _labels(ais: set[str]) -> str:
     return join_words([AI_LABELS[a] for a in AI_ORDER if a in ais])
 
