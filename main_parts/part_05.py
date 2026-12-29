@@ -511,6 +511,8 @@ async def api_scrape(
         except Exception as fallback_error:
             print(f"[API] /api/scrape fallback failed: {fallback_error}")
             raise HTTPException(status_code=504, detail="Scrape timed out and fallback also failed. Please retry.")
+    except HTTPException:
+        raise  # C14: a plain "we couldn't find that address" keeps its own status and wording
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
